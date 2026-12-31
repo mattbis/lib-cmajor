@@ -1,0 +1,153 @@
+// ============================================================================
+// libcmajor Definitive Fast MIDI Library :: O(active) Monophonic Allocator
+// File      : src-cmajor.library/midi/voice_utils.cmajor
+// Namespace : libcmajor::midi
+// Purpose   : Compact O(activeNotes) held-note stack with channel isolation,
+//             same-key press counting, last-note legato priority, & velocity.
+// ============================================================================
+
+namespace libcmajor::midi
+{
+    struct HeldNote
+    {
+        int   channel;
+        int   pitch;
+        float velocity;
+        int   presses;
+        bool  sustained;
+    }
+
+    // ------------------------------------------------------------------------
+    // Compact O(activeNotes) Monophonic Legato Stack (up to 64 simultaneous keys)
+    // Never scans 640 empty slots per NoteOff!
+    // Handles:
+    //   - Overlapping legato notes with last-note priority
+    //   - Same-channel same-key overlapping presses (press counter)
+    //   - Channel isolation (wrong-channel NoteOff / CC64 ignored)
+    //   - Per-channel Sustain Pedal (CC64)
+    // ------------------------------------------------------------------------
+    struct MonoHeldStack
+    {
+        HeldNote[64] notes;
+        int          count;
+        bool[16]     sustainDown;
+
+        void reset()
+        {
+            this.count = 0;
+            for (wrap<16> ch) this.sustainDown[ch] = false;
+        }
+
+        bool isEmpty() { return this.count == 0; }
+
+        HeldNote top()
+        {
+            if (this.count <= 0) return HeldNote (0, 60, 0.0f, 0, false);
+            return this.notes.at (this.count - 1);
+        }
+
+        // Push or re-trigger (moves to top = last-note priority)
+        void noteOn (int channel, int pitch, float velocity)
+        {
+            let ch = clamp (channel, 0, 15);
+            for (int i = 0; i < this.count; ++i)
+            {
+                if (this.notes.at (i).channel == ch && this.notes.at (i).pitch == pitch)
+                {
+                    let existing = this.notes.at (i);
+                    for (int j = i; j < this.count - 1; ++j)
+                        this.notes.at (j) = this.notes.at (j + 1);
+                    this.notes.at (this.count - 1) = HeldNote (ch, pitch, velocity, existing.presses + 1, false);
+                    return;
+                }
+            }
+            if (this.count >= 64)
+            {
+                // Drop oldest slot
+                for (int j = 0; j < 63; ++j)
+                    this.notes.at (j) = this.notes.at (j + 1);
+                this.count = 63;
+            }
+            this.notes.at (this.count) = HeldNote (ch, pitch, velocity, 1, false);
+            this.count++;
+        }
+
+        // Release note on matching channel (respects press count & CC64 sustain)
+        void noteOff (int channel, int pitch)
+        {
+            let ch = clamp (channel, 0, 15);
+            for (int i = 0; i < this.count; ++i)
+            {
+                if (this.notes.at (i).channel == ch && this.notes.at (i).pitch == pitch)
+                {
+                    if (this.notes.at (i).presses > 1)
+                    {
+                        this.notes.at (i).presses--;
+                        return;
+                    }
+                    if (this.sustainDown[wrap<16> (ch)])
+                    {
+                        this.notes.at (i).presses   = 0;
+                        this.notes.at (i).sustained = true;
+                        return;
+                    }
+                    for (int j = i; j < this.count - 1; ++j)
+                        this.notes.at (j) = this.notes.at (j + 1);
+                    this.count--;
+                    return;
+                }
+            }
+        }
+
+        // Handle CC64 Sustain Pedal on a single channel
+        void setSustain (int channel, bool down)
+        {
+            let ch = clamp (channel, 0, 15);
+            this.sustainDown[wrap<16> (ch)] = down;
+            if (!down)
+            {
+                var w = 0;
+                for (int i = 0; i < this.count; ++i)
+                {
+                    let n = this.notes.at (i);
+                    if (n.channel == ch && n.sustained && n.presses <= 0)
+                        continue;
+                    this.notes.at (w) = n;
+                    w++;
+                }
+                this.count = w;
+            }
+        }
+
+        // Handle CC123 All Notes Off on a single channel
+        void releaseChannel (int channel)
+        {
+            let ch = clamp (channel, 0, 15);
+            this.sustainDown[wrap<16> (ch)] = false;
+            var w = 0;
+            for (int i = 0; i < this.count; ++i)
+            {
+                if (this.notes.at (i).channel != ch)
+                {
+                    this.notes.at (w) = this.notes.at (i);
+                    w++;
+                }
+            }
+            this.count = w;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Branchless Velocity Curve Shaping without pow()
+    // curve in [-1.0 (soft/log) .. 0.0 (linear) .. +1.0 (hard/exp)]
+    // ------------------------------------------------------------------------
+    float velocityCurve (float vel01, float curve)
+    {
+        let v = clamp (vel01, 0.0f, 1.0f);
+        let c = clamp (curve, -1.0f, 1.0f);
+        if (c >= 0.0f)
+            return v * (1.0f - c) + (v * v) * c;
+        let inv = 1.0f - v;
+        return v * (1.0f + c) + (1.0f - inv * inv) * (-c);
+    }
+}

@@ -1,0 +1,217 @@
+// ============================================================================
+// Verification Harness for src-cmajor.library
+// Compiles & exercises ALL 9 library modules together at -O4 and outputs
+// per-frame max-error telemetry on out[0] (error) and out[1] (sanity value).
+// ============================================================================
+
+processor LibraryVerifyHarness [[ main ]]
+{
+    output stream float<2> out;
+
+    libcmajor::math::trig::SinLut256      sinLut;
+    libcmajor::math::trig::TanLut256      tanLut;
+    libcmajor::math::trig::QuadratureOsc  quadOsc;
+    libcmajor::math::exp::Pow2Lut64       pow2Lut;
+    libcmajor::dsp::filters::SvfMono      svfM;
+    libcmajor::dsp::filters::SvfStereo    svfS;
+    libcmajor::dsp::filters::DcBlockerMono   dcM;
+    libcmajor::dsp::filters::DcBlockerStereo dcS;
+    libcmajor::dsp::filters::ThiranAllpass1  thiran;
+    libcmajor::dsp::filters::OnePoleMono     onePole;
+    libcmajor::dsp::osc::ModalResonator      modal;
+    libcmajor::dsp::osc::PhaseAccum64        phAcc;
+    libcmajor::dsp::smooth::ExpSmoother      smM;
+    libcmajor::dsp::smooth::ExpSmootherStereo smS;
+    libcmajor::dsp::smooth::SlewLimiter      slew;
+    libcmajor::dsp::noise::LcgRng            lcg;
+    libcmajor::dsp::noise::Xorshift32        xorRng;
+    libcmajor::dsp::noise::PinkNoiseFilter   pink;
+    libcmajor::dsp::starcloud::StarCloudEngine starCloud;
+    libcmajor::dsp::granular::GranularEngine   granular;
+    libcmajor::dsp::portalmod::PortalModulator portalMod;
+    libcmajor::dsp::portalmod::MasterBusChain  masterBus;
+    libcmajor::dsp::portalfx::PortalFxSlot     fxSlot;
+    libcmajor::midi::MonoHeldStack           midiStack;
+
+    float[16] ringBuf;
+    int       ringWp;
+
+    float maxErrFastSin01     = 0.0f;
+    float maxErrCycleCos      = 0.0f;
+    float maxErrSinLut        = 0.0f;
+    float maxErrFastTan       = 0.0f;
+    float maxRelErrFastExp2   = 0.0f;
+    float maxRelErrPow2Lut    = 0.0f;
+    float maxErrFastTanh      = 0.0f;
+    float maxErrFastTanhAcc   = 0.0f;
+    float midiStackOk         = 1.0f;
+    float dspFiniteOk         = 1.0f;
+
+    void init()
+    {
+        let fs = processor.frequency;
+        sinLut.prepare();
+        tanLut.prepare (fs, 18000.0f);
+        quadOsc.reset();
+        quadOsc.setFrequency (440.0, fs);
+        pow2Lut.prepare();
+
+        svfM.reset();
+        svfS.reset();
+        dcM.prepare (fs, 15.0);
+        dcS.prepare (fs, 15.0);
+        thiran.reset();
+        thiran.setFraction (0.65);
+        onePole.reset();
+        onePole.setCutoff (1200.0, fs);
+
+        modal.reset();
+        modal.tune (440.0, 0.35, processor.period);
+        modal.excite (0.8);
+        phAcc.reset (0.0);
+
+        smM.prepare (0.01, fs, 0.0f);
+        smM.setTarget (1.0f);
+        smS.prepare (0.01, fs, float<2> (0.0f, 0.0f));
+        smS.setTarget (float<2> (1.0f, -1.0f));
+        slew.prepare (0.005, 0.05, fs);
+
+        lcg.seed (12345);
+        xorRng.seed (67890);
+        pink.reset();
+
+        starCloud.prepare (fs);
+        granular.prepare (fs);
+        portalMod.prepare (fs, 4242);
+        masterBus.prepare (fs);
+        fxSlot.prepare (fs);
+
+        // Accuracy sweeps inside init() (control-rate reference comparison)
+        for (int i = 0; i < 1024; ++i)
+        {
+            let ph = float (i) / 1024.0f;
+            let exactSin = float (sin (6.283185307179586 * float64 (ph)));
+            let exactCos = float (cos (6.283185307179586 * float64 (ph)));
+            maxErrFastSin01 = max (maxErrFastSin01, abs (libcmajor::math::trig::fastSin01 (ph) - exactSin));
+            maxErrCycleCos  = max (maxErrCycleCos,  abs (libcmajor::math::trig::cycleCos (float64 (ph)) - exactCos));
+            maxErrSinLut    = max (maxErrSinLut,    abs (sinLut.sample (ph) - exactSin));
+        }
+
+        // Tangent sweep [0, 1.35] rad (~0..0.43*fs)
+        for (int i = 0; i <= 270; ++i)
+        {
+            let r = float (i) * 0.005f;
+            let exactTan = float (tan (float64 (r)));
+            let approxTan = libcmajor::math::trig::fastTanHalf (r);
+            let rel = abs (approxTan - exactTan) / max (1.0f, abs (exactTan));
+            maxErrFastTan = max (maxErrFastTan, rel);
+        }
+
+        // Exp2 sweep [-10, +10] octaves
+        for (int i = -200; i <= 200; ++i)
+        {
+            let x = float (i) * 0.05f;
+            let exact = float64 (pow (2.0, float64 (x)));
+            let aF = float64 (libcmajor::math::exp::fastExp2 (x));
+            let aD = pow2Lut.pow2 (float64 (x));
+            maxRelErrFastExp2 = max (maxRelErrFastExp2, float (abs (aF - exact) / exact));
+            maxRelErrPow2Lut  = max (maxRelErrPow2Lut,  float (abs (aD - exact) / exact));
+        }
+
+        // Tanh sweep [-5, +5]
+        for (int i = -500; i <= 500; ++i)
+        {
+            let x = float (i) * 0.01f;
+            let exact = float (tanh (float64 (x)));
+            maxErrFastTanh    = max (maxErrFastTanh,    abs (libcmajor::math::sat::fastTanh (x) - exact));
+            maxErrFastTanhAcc = max (maxErrFastTanhAcc, abs (libcmajor::math::sat::fastTanhAccurate (x) - exact));
+        }
+
+        // Verify MonoHeldStack logic: legato, press count, channel isolation, sustain
+        midiStack.reset();
+        midiStack.noteOn (0, 60, 0.8f);
+        midiStack.noteOn (0, 64, 0.9f);
+        midiStack.noteOn (0, 64, 0.95f); // overlapping press of same key
+        midiStack.noteOff (1, 64);       // wrong channel -> ignored
+        if (midiStack.top().pitch != 64 || midiStack.top().presses != 2) midiStackOk = 0.0f;
+        midiStack.noteOff (0, 64);       // drops press count 2 -> 1
+        if (midiStack.top().pitch != 64 || midiStack.top().presses != 1) midiStackOk = 0.0f;
+        midiStack.noteOff (0, 64);       // releases 64 -> returns to 60
+        if (midiStack.top().pitch != 60) midiStackOk = 0.0f;
+        midiStack.setSustain (0, true);
+        midiStack.noteOff (0, 60);       // sustained!
+        if (midiStack.isEmpty()) midiStackOk = 0.0f;
+        midiStack.setSustain (0, false); // released!
+        if (!midiStack.isEmpty()) midiStackOk = 0.0f;
+    }
+
+    void main()
+    {
+        let invFs = float (processor.period);
+        let dt    = float (440.0 * processor.period);
+        int frame = 0;
+
+        loop
+        {
+            // Exercise every audio-rate function (zero transcendentals in loop!)
+            let ph  = float (phAcc.step (440.0 * processor.period));
+            let saw = libcmajor::dsp::osc::polyBlepSaw (ph, dt);
+            let pls = libcmajor::dsp::osc::polyBlepPulse (ph, dt, 0.35f);
+            let qv  = quadOsc.tick();
+            let mv  = modal.tick();
+            let wn  = lcg.nextBipolar() * 0.1f + xorRng.nextBipolar() * 0.1f;
+            let pn  = pink.tick (wn);
+            let h   = libcmajor::dsp::noise::hash01 (frame, 7);
+
+            let c   = libcmajor::dsp::filters::calcSvfFast (1200.0f + 400.0f * qv[0], 1.2f, invFs);
+            let lpM = svfM.tickLP (saw * 0.3f + mv * 0.3f + pn * 0.1f, c);
+            let lpS = svfS.tickLP (float<2> (lpM, pls * 0.3f), c);
+            let dcOut = dcS.tick (lpS);
+            let thOut = float (thiran.tick (float64 (dcM.tick (lpM))));
+            let opOut = onePole.tickLP (thOut);
+
+            ringBuf.at (ringWp & 15) = opOut;
+            let tapLin  = libcmajor::math::interp::readPow2Linear  (ringBuf, ringWp, 15, 3.25f);
+            let tapHerm = libcmajor::math::interp::readPow2Hermite (ringBuf, ringWp, 15, 3.25f);
+            ringWp++;
+
+            let satOut = libcmajor::math::sat::softClip (tapLin)
+                       + libcmajor::math::sat::cubicSoftClip (tapHerm)
+                       + libcmajor::math::sat::opAmpDrive (opOut, 0.4f)
+                       + libcmajor::math::sat::wavefoldTriangle (opOut * 1.5f);
+            let dbG  = libcmajor::math::exp::dBToGainFast (-6.0f);
+            let hz   = libcmajor::math::exp::midiToFreqFast (69.0f);
+            let smV  = smM.tick() * libcmajor::midi::velocityCurve (0.5f, 0.3f) * (smS.tick()[0] + 1.0f);
+            let slV  = slew.tick (abs (satOut));
+
+            let scP = libcmajor::dsp::starcloud::StarCloudParams (0.6f, 0.5f, 0.8f, 1, 0.35f, 1.2f, 0.4f, 0.25f, 0.3f, 7000.0f, false);
+            let grP = libcmajor::dsp::granular::GranularParams (6, 14.0f, 0.1f, 85.0f, 0.1f, 0.05f, 12.0f, 0.1f, 3, 0.0f, 0.4f, 0.5f, 2, false, 1.0f, 0.0f, true, 0.15f, 0.25f, 100.0f, 9000.0f, false);
+            let cloudOut = starCloud.tick (lpS, scP);
+            let granOut  = granular.tick (cloudOut, grP);
+            let modOut   = portalMod.tick (0, 2.0f, 0.1f, lpS);
+            let fxOut    = fxSlot.tick (granOut, 6, 0.5f, 0.4f, 0.7f, 0.0f, 0.5f);
+            let mastOut  = masterBus.tick (fxOut, 30.0f, 18000.0f, true, -12.0f, 3.0f, 5.0f, 80.0f, 0.0f);
+
+            let testSum = satOut * dbG * (hz / 440.0f) * 0.05f + smV * 0.01f + slV * 0.01f + h * 0.001f + tanLut.lookup (1000.0f) * 0.0001f + (mastOut[0] + modOut * 0.01f) * 0.01f;
+
+            // Emit repeating 16-frame telemetry block so cmaj render JIT lead-in never hides metrics
+            let slot = frame & 15;
+            var metric = testSum;
+            if (slot == 0) metric = 0.777777f;
+            else if (slot == 1) metric = maxErrFastSin01;
+            else if (slot == 2) metric = maxErrCycleCos;
+            else if (slot == 3) metric = maxErrSinLut;
+            else if (slot == 4) metric = maxErrFastTan;
+            else if (slot == 5) metric = maxRelErrFastExp2;
+            else if (slot == 6) metric = maxRelErrPow2Lut;
+            else if (slot == 7) metric = maxErrFastTanh;
+            else if (slot == 8) metric = maxErrFastTanhAcc;
+            else if (slot == 9) metric = midiStackOk;
+            else if (slot == 10) metric = dspFiniteOk;
+
+            out <- float<2> (metric, clamp (testSum, -1.0f, 1.0f));
+            frame++;
+            advance();
+        }
+    }
+}

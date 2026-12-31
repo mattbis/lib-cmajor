@@ -1,0 +1,256 @@
+// ============================================================================
+// libcmajor Definitive Fast DSP Library :: Filters & Fractional Allpass
+// File      : src-cmajor.library/dsp/filters_svf.cmajor
+// Namespace : libcmajor::dsp::filters
+// Purpose   : Zero-transcendental audio-rate Cytomic TPT SVF (mono & stereo),
+//             DC blocker, 1-pole LP/HP, and 1st-order Thiran fractional allpass.
+// ============================================================================
+
+namespace libcmajor::dsp::filters
+{
+    // Local Padé [5/4] tan(x) for standalone self-containment (error < 0.002% up to 0.43*fs)
+    float svfFastTan (float rad)
+    {
+        let x  = clamp (rad, 0.0f, 1.38f);
+        let x2 = x * x;
+        let x4 = x2 * x2;
+        return x * (945.0f - 105.0f * x2 + x4) / (945.0f - 420.0f * x2 + 15.0f * x4);
+    }
+
+    // ------------------------------------------------------------------------
+    // 1. Cytomic / Andrew Simper TPT State Variable Filter (SVF)
+    //    Unconditionally stable under audio-rate cutoff & resonance modulation!
+    // ------------------------------------------------------------------------
+    struct SvfCoeffs
+    {
+        float g;
+        float k;
+        float a1;
+        float a2;
+        float a3;
+    }
+
+    // Audio-rate safe (ZERO tan() calls!): call per sample or per block
+    SvfCoeffs calcSvfFast (float cutoffHz, float q, float invSampleRate)
+    {
+        let g  = svfFastTan (3.14159265f * clamp (cutoffHz * invSampleRate, 0.0001f, 0.43f));
+        let k  = 1.0f / max (0.5f, q);
+        let a1 = 1.0f / (1.0f + g * (g + k));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        return SvfCoeffs (g, k, a1, a2, a3);
+    }
+
+    // Control-rate exact (call in init() or event handlers)
+    SvfCoeffs calcSvfExact (float64 cutoffHz, float64 q, float64 sampleRate)
+    {
+        let fs = max (1000.0, sampleRate);
+        let g  = float (tan (3.1415926535897932 * clamp (cutoffHz / fs, 0.0001, 0.45)));
+        let k  = float (1.0 / max (0.5, q));
+        let a1 = 1.0f / (1.0f + g * (g + k));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        return SvfCoeffs (g, k, a1, a2, a3);
+    }
+
+    struct SvfMono
+    {
+        float ic1eq;
+        float ic2eq;
+
+        void reset() { this.ic1eq = 0.0f; this.ic2eq = 0.0f; }
+
+        float tickLP (float x, const SvfCoeffs& c)
+        {
+            let v3 = x - this.ic2eq;
+            let v1 = c.a1 * this.ic1eq + c.a2 * v3;
+            let v2 = this.ic2eq + c.a2 * this.ic1eq + c.a3 * v3;
+            this.ic1eq = 2.0f * v1 - this.ic1eq;
+            this.ic2eq = 2.0f * v2 - this.ic2eq;
+            return v2;
+        }
+
+        float tickBP (float x, const SvfCoeffs& c)
+        {
+            let v3 = x - this.ic2eq;
+            let v1 = c.a1 * this.ic1eq + c.a2 * v3;
+            let v2 = this.ic2eq + c.a2 * this.ic1eq + c.a3 * v3;
+            this.ic1eq = 2.0f * v1 - this.ic1eq;
+            this.ic2eq = 2.0f * v2 - this.ic2eq;
+            return v1;
+        }
+
+        float tickHP (float x, const SvfCoeffs& c)
+        {
+            let v3 = x - this.ic2eq;
+            let v1 = c.a1 * this.ic1eq + c.a2 * v3;
+            let v2 = this.ic2eq + c.a2 * this.ic1eq + c.a3 * v3;
+            this.ic1eq = 2.0f * v1 - this.ic1eq;
+            this.ic2eq = 2.0f * v2 - this.ic2eq;
+            return x - c.k * v1 - v2;
+        }
+
+        float tickNotch (float x, const SvfCoeffs& c)
+        {
+            let v3 = x - this.ic2eq;
+            let v1 = c.a1 * this.ic1eq + c.a2 * v3;
+            let v2 = this.ic2eq + c.a2 * this.ic1eq + c.a3 * v3;
+            this.ic1eq = 2.0f * v1 - this.ic1eq;
+            this.ic2eq = 2.0f * v2 - this.ic2eq;
+            return x - c.k * v1;
+        }
+    }
+
+    struct SvfStereo
+    {
+        float<2> ic1eq;
+        float<2> ic2eq;
+
+        void reset() { this.ic1eq = 0.0f; this.ic2eq = 0.0f; }
+
+        float<2> tickLP (float<2> x, const SvfCoeffs& c)
+        {
+            let v3 = x - this.ic2eq;
+            let v1 = this.ic1eq * c.a1 + v3 * c.a2;
+            let v2 = this.ic2eq + this.ic1eq * c.a2 + v3 * c.a3;
+            this.ic1eq = v1 * 2.0f - this.ic1eq;
+            this.ic2eq = v2 * 2.0f - this.ic2eq;
+            return v2;
+        }
+
+        float<2> tickBP (float<2> x, const SvfCoeffs& c)
+        {
+            let v3 = x - this.ic2eq;
+            let v1 = this.ic1eq * c.a1 + v3 * c.a2;
+            let v2 = this.ic2eq + this.ic1eq * c.a2 + v3 * c.a3;
+            this.ic1eq = v1 * 2.0f - this.ic1eq;
+            this.ic2eq = v2 * 2.0f - this.ic2eq;
+            return v1;
+        }
+
+        float<2> tickHP (float<2> x, const SvfCoeffs& c)
+        {
+            let v3 = x - this.ic2eq;
+            let v1 = this.ic1eq * c.a1 + v3 * c.a2;
+            let v2 = this.ic2eq + this.ic1eq * c.a2 + v3 * c.a3;
+            this.ic1eq = v1 * 2.0f - this.ic1eq;
+            this.ic2eq = v2 * 2.0f - this.ic2eq;
+            return x - v1 * c.k - v2;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. 15 Hz AC-Coupling DC Blocker (float64 state prevents limit-cycle noise)
+    // ------------------------------------------------------------------------
+    struct DcBlockerMono
+    {
+        float64 x1;
+        float64 y1;
+        float64 r;
+
+        void prepare (float64 sampleRate, float64 cutoffHz)
+        {
+            this.r  = clamp (1.0 - (6.283185307179586 * cutoffHz / max (1000.0, sampleRate)), 0.9, 0.9999);
+            this.x1 = 0.0;
+            this.y1 = 0.0;
+        }
+
+        void prepare (float64 sampleRate) { this.prepare (sampleRate, 15.0); }
+
+        void reset() { this.x1 = 0.0; this.y1 = 0.0; }
+
+        float tick (float xIn)
+        {
+            let x = float64 (xIn);
+            let y = x - this.x1 + this.r * this.y1;
+            this.x1 = x;
+            this.y1 = y;
+            return float (y);
+        }
+    }
+
+    struct DcBlockerStereo
+    {
+        float64<2> x1;
+        float64<2> y1;
+        float64    r;
+
+        void prepare (float64 sampleRate, float64 cutoffHz)
+        {
+            this.r  = clamp (1.0 - (6.283185307179586 * cutoffHz / max (1000.0, sampleRate)), 0.9, 0.9999);
+            this.x1 = 0.0;
+            this.y1 = 0.0;
+        }
+
+        void prepare (float64 sampleRate) { this.prepare (sampleRate, 15.0); }
+
+        void reset() { this.x1 = 0.0; this.y1 = 0.0; }
+
+        float<2> tick (float<2> xIn)
+        {
+            let x = float64<2> (float64 (xIn[0]), float64 (xIn[1]));
+            let y = x - this.x1 + this.y1 * this.r;
+            this.x1 = x;
+            this.y1 = y;
+            return float<2> (float (y[0]), float (y[1]));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. First-Order Thiran Allpass Fractional Delay
+    //    Flat magnitude response (zero HF damping!) for Karplus-Strong & bowed
+    //    string waveguides. Keep frac in [0.15, 1.15] (optimal near 0.5..1.0).
+    // ------------------------------------------------------------------------
+    struct ThiranAllpass1
+    {
+        float64 x1;
+        float64 y1;
+        float64 a;
+
+        void reset() { this.x1 = 0.0; this.y1 = 0.0; this.a = 0.0; }
+
+        void setFraction (float64 fracDelay)
+        {
+            let f = clamp (fracDelay, 0.05, 1.5);
+            this.a = (1.0 - f) / (1.0 + f);
+        }
+
+        float64 tick (float64 x)
+        {
+            let y = this.a * x + this.x1 - this.a * this.y1;
+            this.x1 = x;
+            this.y1 = y;
+            return y;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Simple One-Pole Lowpass / Highpass
+    // ------------------------------------------------------------------------
+    struct OnePoleMono
+    {
+        float z;
+        float alpha;
+
+        void reset() { this.z = 0.0f; }
+        void reset (float v) { this.z = v; }
+
+        void setCutoff (float64 hz, float64 sampleRate)
+        {
+            let fs = max (1000.0, sampleRate);
+            this.alpha = float (clamp (1.0 - exp (-6.283185307179586 * hz / fs), 0.0, 1.0));
+        }
+
+        float tickLP (float x)
+        {
+            this.z += (x - this.z) * this.alpha;
+            return this.z;
+        }
+
+        float tickHP (float x)
+        {
+            this.z += (x - this.z) * this.alpha;
+            return x - this.z;
+        }
+    }
+}

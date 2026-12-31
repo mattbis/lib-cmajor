@@ -1,0 +1,26 @@
+{
+    "CmajorVersion": 1,
+    "ID": "local.matt.libcmajor.library_verify",
+    "version": "1.0.0",
+    "name": "libcmajor Library Verify Harness",
+    "description": "Compiles and verifies all src-cmajor.library modules at -O4",
+    "category": "synth",
+    "manufacturer": "Matt",
+    "isInstrument": true,
+    "source": [
+        "../math/fast_trig.cmajor",
+        "../math/fast_exp_log.cmajor",
+        "../math/fast_saturators.cmajor",
+        "../math/fast_interp.cmajor",
+        "../dsp/filters_svf.cmajor",
+        "../dsp/oscillators.cmajor",
+        "../dsp/smoothing.cmajor",
+        "../dsp/noise_prng.cmajor",
+        "../dsp/star_cloud.cmajor",
+        "../dsp/granular_delay.cmajor",
+        "../dsp/portal_mod_comp.cmajor",
+        "../dsp/portal_fx_slots.cmajor",
+        "../midi/voice_utils.cmajor",
+        "verify_library.cmajor"
+    ]
+}

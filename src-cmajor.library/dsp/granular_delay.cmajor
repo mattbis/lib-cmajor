@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// ============================================================================
+// libcmajor DSP Library :: Low-CPU Portal-Inspired Stereo Granular Delay
+// File      : src-cmajor.library/dsp/granular_delay.cmajor
+// Namespace : libcmajor::dsp::granular
+// Purpose   : 12-voice stereo granular processor with Stretch scrub/retrigger,
+//             Scale pitch quantizer, percussive/Hann/plateau window shaper,
+//             reverse/alternating/random grains, and damped grain delay FB.
+//             Zero transcendentals in audio-rate tick().
+// ============================================================================
+
+namespace libcmajor::dsp::granular
+{
+    let GRAIN_BUF_SIZE = 262144; // 2^18 -> ~2.73s @ 96kHz, ~1.36s @ 192kHz
+    let GRAIN_BUF_MASK = GRAIN_BUF_SIZE - 1;
+    let MAX_GRAINS     = 12;
+
+    // 12-tone bitmasks for scale quantization (bit 0 = root)
+    // 0:Free, 1:Octaves, 2:Fifths, 3:Oct+5th, 4:Minor, 5:Major, 6:PentMin, 7:Dim7
+    const int[8] SCALE_MASKS = (
+        0xFFF, // Free (chromatic)
+        0x001, // Octaves (0)
+        0x081, // Fifths (0, 7)
+        0x081, // Oct+5th (0, 7)
+        0x5AD, // Natural Minor (0, 2, 3, 5, 7, 8, 10)
+        0xAB5, // Major (0, 2, 4, 5, 7, 9, 11)
+        0x4A9, // Minor Pentatonic (0, 3, 5, 7, 10)
+        0x249  // Diminished 7th (0, 3, 6, 9)
+    );
+
+    const float[13] POW2_OCT_LUT = (
+        0.0625f, 0.125f, 0.25f, 0.5f, 1.0f, 2.0f, 4.0f, 8.0f, 16.0f, 32.0f, 64.0f, 128.0f, 256.0f
+    );
+
+    const float[13] INV_SQRT_GRAIN_LUT = (
+        1.0f, 1.0f, 0.70710678f, 0.57735027f, 0.5f, 0.44721360f, 0.40824829f,
+        0.37796447f, 0.35355339f, 0.33333333f, 0.31622777f, 0.30151134f, 0.28867513f
+    );
+
+    float fastExp2Semitones (float semi)
+    {
+        let oct = clamp (semi * 0.0833333333f, -4.0f, 4.0f);
+        let fi  = floor (oct);
+        let xi  = clamp (int (fi) + 4, 0, 8);
+        let xf  = oct - fi;
+        let p   = 1.0f + xf * (0.69314718f + xf * (0.24022651f + xf * (0.05550411f + xf * 0.01112220f)));
+        return POW2_OCT_LUT.at (xi) * p;
+    }
+
+    int quantizeSemitone (int semi, int scaleIdx)
+    {
+        if (scaleIdx <= 0) return semi;
+        let mask = SCALE_MASKS.at (clamp (scaleIdx, 0, 7));
+        var bestDist = 99;
+        var bestNote = semi;
+        for (int off = -6; off <= 6; ++off)
+        {
+            let cand = semi + off;
+            var mod12 = cand - (cand / 12) * 12;
+            if (mod12 < 0) mod12 += 12;
+            if (((mask >>> mod12) & 1) != 0)
+            {
+                let d = abs (off);
+                if (d < bestDist) { bestDist = d; bestNote = cand; }
+            }
+        }
+        return bestNote;
+    }
+
+    struct GrainVoice
+    {
+        bool    active;
+        float   age;
+        float   invDur;
+        float64 readPos;
+        float64 speed;
+        float   gainL;
+        float   gainR;
+        float   shape;
+    }
+
+    struct GranularParams
+    {
+        int   numGrains;      // 1..12
+        float densityHz;      // 1..80 Hz
+        float densityRnd;     // 0..1
+        float sizeMs;         // 12..650 ms
+        float sizeRnd;        // 0..1
+        float offsetSec;      // 0..1.2 s
+        float pitchSemi;      // -24..+24 st
+        float pitchRnd;       // 0..1
+        int   scaleMode;      // 0..7
+        float pan;            // -1..+1
+        float panRnd;         // 0..1
+        float shape;          // 0=Perc, 0.5=Hann-Bell, 1=Plateau
+        int   reverseMode;    // 0=Fwd, 1=Rev, 2=Alt, 3=Random
+        bool  stretchActive;
+        float stretchSpeed;   // -2.0..+2.0 (0 = freeze!)
+        float retriggerHz;    // 0..16 Hz
+        bool  delayActive;
+        float delaySec;       // 0.01..1.0 s
+        float feedback;       // 0..0.90
+        float fbHpHz;         // 20..2000 Hz
+        float fbLpHz;         // 600..18000 Hz
+        bool  freeze;
+    }
+
+    struct GranularEngine
+    {
+        float<2>[GRAIN_BUF_SIZE] buf;
+        int writePos;
+
+        GrainVoice[MAX_GRAINS] grains;
+        float spawnPhase;
+        float stretchAccum;
+        float retriggerPhase;
+        int   altToggle;
+        int   rngState;
+
+        float64 sampleRate;
+        float   invSampleRate;
+
+        float<2> fbState;
+        float<2> fbLpZ;
+        float<2> fbHpZ;
+        float<2> dcX1;
+        float<2> dcY1;
+        float    dcR;
+
+        void prepare (float64 fs)
+        {
+            this.sampleRate     = max (8000.0, fs);
+            this.invSampleRate  = float (1.0 / this.sampleRate);
+            this.writePos       = 0;
+            this.spawnPhase     = 1.0f;
+            this.stretchAccum   = 0.0f;
+            this.retriggerPhase = 0.0f;
+            this.altToggle      = 0;
+            this.rngState       = 0x3A9C51F7;
+            this.fbState        = 0.0f;
+            this.fbLpZ          = 0.0f;
+            this.fbHpZ          = 0.0f;
+            this.dcX1           = 0.0f;
+            this.dcY1           = 0.0f;
+            this.dcR            = float (1.0 - (6.283185307179586 * 14.0 / this.sampleRate));
+
+            for (int i = 0; i < MAX_GRAINS; ++i)
+                this.grains.at (i).active = false;
+        }
+
+        void reset()
+        {
+            this.fbState        = 0.0f;
+            this.fbLpZ          = 0.0f;
+            this.fbHpZ          = 0.0f;
+            this.dcX1           = 0.0f;
+            this.dcY1           = 0.0f;
+            this.stretchAccum   = 0.0f;
+            this.retriggerPhase = 0.0f;
+            for (int i = 0; i < MAX_GRAINS; ++i)
+                this.grains.at (i).active = false;
+        }
+
+        float nextRand01()
+        {
+            var x = this.rngState;
+            if (x == 0) x = 0x3A9C51F7;
+            x ^= x << 13;
+            x ^= x >>> 17;
+            x ^= x << 5;
+            this.rngState = x;
+            return float ((x >>> 8) & 0xFFFFFF) * (1.0f / 16777215.0f);
+        }
+
+        float nextRandBipolar()
+        {
+            return this.nextRand01() * 2.0f - 1.0f;
+        }
+
+        float onePoleAlpha (float hz)
+        {
+            let w = clamp (6.283185307f * hz * this.invSampleRate, 0.0001f, 3.0f);
+            return w / (1.0f + w);
+        }
+
+        float<2> readHermite (float64 pos)
+        {
+            let fp = floor (pos);
+            let t  = float (pos - fp);
+            let i0 = int (fp) & GRAIN_BUF_MASK;
+            let im1 = (i0 - 1) & GRAIN_BUF_MASK;
+            let i1  = (i0 + 1) & GRAIN_BUF_MASK;
+            let i2  = (i0 + 2) & GRAIN_BUF_MASK;
+
+            let ym1 = this.buf.at (im1);
+            let y0  = this.buf.at (i0);
+            let y1  = this.buf.at (i1);
+            let y2  = this.buf.at (i2);
+
+            let c1 = (y1 - ym1) * 0.5f;
+            let c2 = ym1 - y0 * 2.5f + y1 * 2.0f - y2 * 0.5f;
+            let c3 = (y2 - ym1) * 0.5f + (y0 - y1) * 1.5f;
+            return ((c3 * t + c2) * t + c1) * t + y0;
+        }
+
+        // Branchless zero-trig window: 0=Percussive, 0.5=Smooth Bell, 1=Wide Plateau
+        float evalWindow (float u, float shape)
+        {
+            let bell = 16.0f * u * u * (1.0f - u) * (1.0f - u);
+            if (shape <= 0.5f)
+            {
+                let att = min (1.0f, u * 16.0f);
+                let dec = (1.0f - u);
+                let perc = att * dec * dec;
+                let m = shape * 2.0f;
+                return perc + (bell - perc) * m;
+            }
+            let plat = min (1.0f, u * 10.0f) * min (1.0f, (1.0f - u) * 10.0f);
+            let m = (shape - 0.5f) * 2.0f;
+            return bell + (plat - bell) * m;
+        }
+
+        void spawnGrain (const GranularParams& p)
+        {
+            let cap = clamp (p.numGrains, 1, MAX_GRAINS);
+            var slot = -1;
+            var oldestAge = -1.0f;
+            var oldestIdx = 0;
+
+            for (int i = 0; i < MAX_GRAINS; ++i)
+            {
+                if (i >= cap) break;
+                if (! this.grains.at (i).active) { slot = i; break; }
+                let normAge = this.grains.at (i).age * this.grains.at (i).invDur;
+                if (normAge > oldestAge) { oldestAge = normAge; oldestIdx = i; }
+            }
+            if (slot < 0) slot = oldestIdx;
+
+            let fs = float (this.sampleRate);
+            let sizeJitter = 1.0f + this.nextRandBipolar() * p.sizeRnd * 0.65f;
+            let durSamp    = clamp (p.sizeMs * 0.001f * sizeJitter * fs, 128.0f, float (GRAIN_BUF_SIZE / 2));
+
+            // Pitch + Scale Quantize
+            var semi = p.pitchSemi + this.nextRandBipolar() * p.pitchRnd * 24.0f;
+            if (p.scaleMode > 0)
+            {
+                let q = quantizeSemitone (int (floor (semi + 0.5f)), p.scaleMode);
+                semi = float (q);
+            }
+            var rate = fastExp2Semitones (semi);
+
+            // Reverse direction mode
+            var isRev = false;
+            if (p.reverseMode == 1) isRev = true;
+            else if (p.reverseMode == 2) { isRev = (this.altToggle != 0); this.altToggle ^= 1; }
+            else if (p.reverseMode == 3) { isRev = (this.nextRand01() >= 0.5f); }
+
+            let dir = isRev ? -1.0 : 1.0;
+
+            // Compute start read position safely inside captured history
+            let baseOff = clamp (p.offsetSec, 0.0f, 1.3f) * fs;
+            let delOff  = p.delayActive ? clamp (p.delaySec, 0.0f, 1.0f) * fs : 0.0f;
+            let stretchOff = p.stretchActive ? this.stretchAccum : 0.0f;
+            let jitterOff  = this.nextRand01() * p.densityRnd * 0.04f * fs;
+
+            var totalBack = baseOff + delOff + stretchOff + jitterOff;
+            if (dir > 0.0)
+                totalBack += float (rate) * durSamp + 16.0f;
+            else
+                totalBack += 16.0f;
+
+            totalBack = clamp (totalBack, 16.0f, float (GRAIN_BUF_SIZE - 4096));
+            var startPos = float64 (this.writePos) - float64 (totalBack);
+
+            // Stereo Pan + Pan Random
+            let pPan = clamp (p.pan + this.nextRandBipolar() * p.panRnd, -1.0f, 1.0f);
+            let gL   = clamp (1.0f - max (0.0f, pPan), 0.0f, 1.0f);
+            let gR   = clamp (1.0f + min (0.0f, pPan), 0.0f, 1.0f);
+
+            if (startPos < 0.0) startPos += float64 (GRAIN_BUF_SIZE);
+            var g = GrainVoice (true, 0.0f, 1.0f / durSamp, startPos, float64 (rate) * dir, gL, gR, clamp (p.shape, 0.0f, 1.0f));
+            this.grains.at (slot) = g;
+        }
+
+        float<2> tick (float<2> sigIn, const GranularParams& p)
+        {
+            // 1. Write input + filtered delay feedback into circular buffer (unless frozen)
+            if (! p.freeze)
+            {
+                var fb = float<2> (0.0f, 0.0f);
+                if (p.delayActive && p.feedback > 0.001f)
+                {
+                    let lpA = this.onePoleAlpha (clamp (p.fbLpHz, 400.0f, 18000.0f));
+                    let hpA = this.onePoleAlpha (clamp (p.fbHpHz, 20.0f, 4000.0f));
+                    this.fbLpZ += (this.fbState - this.fbLpZ) * lpA;
+                    this.fbHpZ += (this.fbLpZ - this.fbHpZ) * hpA;
+                    let filtered = this.fbLpZ - this.fbHpZ;
+                    let soft = float<2> (
+                        filtered[0] / (1.0f + abs (filtered[0]) * 0.65f),
+                        filtered[1] / (1.0f + abs (filtered[1]) * 0.65f)
+                    );
+                    fb = soft * clamp (p.feedback, 0.0f, 0.90f);
+                }
+
+                this.writePos = (this.writePos + 1) & GRAIN_BUF_MASK;
+                this.buf.at (this.writePos) = sigIn + fb;
+            }
+
+            // 2. Stretch playhead scrub & retrigger
+            if (p.stretchActive)
+            {
+                // stretchSpeed = 1.0 -> normal realtime (accum stays 0)
+                // stretchSpeed = 0.0 -> frozen read head drifting back 1 sample per sample
+                this.stretchAccum += (1.0f - clamp (p.stretchSpeed, -2.0f, 2.0f));
+                let maxAccum = float (GRAIN_BUF_SIZE) * 0.45f;
+                if (this.stretchAccum < 0.0f) this.stretchAccum = 0.0f;
+                if (this.stretchAccum > maxAccum) this.stretchAccum = maxAccum;
+
+                if (p.retriggerHz > 0.05f)
+                {
+                    this.retriggerPhase += p.retriggerHz * this.invSampleRate;
+                    if (this.retriggerPhase >= 1.0f)
+                    {
+                        this.retriggerPhase -= floor (this.retriggerPhase);
+                        this.stretchAccum = 0.0f;
+                    }
+                }
+            }
+            else
+            {
+                this.stretchAccum = 0.0f;
+            }
+
+            // 3. Grain spawn clock with Density Random jitter
+            let jit = 1.0f + this.nextRandBipolar() * p.densityRnd * 0.45f;
+            let rateHz = clamp (p.densityHz * jit, 0.5f, 120.0f);
+            this.spawnPhase += rateHz * this.invSampleRate;
+            if (this.spawnPhase >= 1.0f)
+            {
+                this.spawnPhase -= floor (this.spawnPhase);
+                this.spawnGrain (p);
+            }
+
+            // 4. Sum active grains
+            var acc = float<2> (0.0f, 0.0f);
+            var activeCount = 0;
+
+            for (int i = 0; i < MAX_GRAINS; ++i)
+            {
+                var g = this.grains.at (i);
+                if (! g.active) continue;
+
+                let u = g.age * g.invDur;
+                if (u >= 1.0f)
+                {
+                    g.active = false;
+                    this.grains.at (i) = g;
+                    continue;
+                }
+
+                let w   = this.evalWindow (u, g.shape);
+                let smp = this.readHermite (g.readPos);
+                acc += float<2> (smp[0] * g.gainL, smp[1] * g.gainR) * w;
+
+                g.age += 1.0f;
+                g.readPos += g.speed;
+                if (g.readPos < 0.0) g.readPos += float64 (GRAIN_BUF_SIZE);
+                else if (g.readPos >= float64 (GRAIN_BUF_SIZE)) g.readPos -= float64 (GRAIN_BUF_SIZE);
+                this.grains.at (i) = g;
+                activeCount++;
+            }
+
+            let norm = INV_SQRT_GRAIN_LUT.at (clamp (activeCount, 0, MAX_GRAINS));
+            let outRaw = acc * (norm * 1.35f);
+
+            // AC couple & store feedback state
+            let dcOut = (outRaw - this.dcX1) + this.dcY1 * this.dcR;
+            this.dcX1 = outRaw;
+            this.dcY1 = dcOut;
+
+            let safeOut = float<2> (
+                dcOut[0] / (1.0f + abs (dcOut[0]) * 0.25f),
+                dcOut[1] / (1.0f + abs (dcOut[1]) * 0.25f)
+            );
+            this.fbState = safeOut;
+            return safeOut;
+        }
+    }
+}

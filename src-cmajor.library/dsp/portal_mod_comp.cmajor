@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// ============================================================================
+// libcmajor DSP Library :: Portal-Inspired Modulators & Master Bus
+// File      : src-cmajor.library/dsp/portal_mod_comp.cmajor
+// Namespace : libcmajor::dsp::portalmod
+// Purpose   : Tempo sync division helpers, Dual LFO/Env/S&H Modulator with
+//             Humanize, and Master HP/LP SVF + Soft-Knee Bus Compressor.
+//             Zero transcendentals in audio-rate tick().
+// ============================================================================
+
+namespace libcmajor::dsp::portalmod
+{
+    // Sync divisions: 0=1/32, 1=1/16T, 2=1/16, 3=1/8T, 4=1/16D, 5=1/8,
+    //                 6=1/4T, 7=1/8D, 8=1/4, 9=1/2T, 10=1/4D, 11=1/2, 12=1/1
+    const float[13] SYNC_BEATS = (
+        0.125f, 0.16666667f, 0.25f, 0.33333333f, 0.375f, 0.5f,
+        0.66666667f, 0.75f, 1.0f, 1.33333333f, 1.5f, 2.0f, 4.0f
+    );
+
+    const float[25] POW2_INT = (
+        0.000244140625f, 0.00048828125f, 0.0009765625f, 0.001953125f,
+        0.00390625f,     0.0078125f,     0.015625f,     0.03125f,
+        0.0625f,         0.125f,         0.25f,         0.5f,
+        1.0f,
+        2.0f,            4.0f,           8.0f,          16.0f,
+        32.0f,           64.0f,          128.0f,        256.0f,
+        512.0f,          1024.0f,        2048.0f,       4096.0f
+    );
+
+    float fastExp2 (float x)
+    {
+        let xc = clamp (x, -12.0f, 11.9999f);
+        let fi = floor (xc);
+        let xi = clamp (int (fi) + 12, 0, 24);
+        let xf = xc - fi;
+        let p  = 1.0f + xf * (0.69314718f + xf * (0.24022651f + xf * (0.05550411f + xf * 0.01112220f)));
+        return POW2_INT.at (xi) * p;
+    }
+
+    float fastLog2 (float x)
+    {
+        var v = max (1.0e-7f, x);
+        var e = 0.0f;
+        while (v >= 2.0f) { v *= 0.5f; e += 1.0f; }
+        while (v <  1.0f) { v *= 2.0f; e -= 1.0f; }
+        let u = (v - 1.0f) / (v + 1.0f);
+        let u2 = u * u;
+        let lnV = 2.0f * u * (1.0f + u2 * (0.33333333f + u2 * 0.2f));
+        return e + lnV * 1.44269504f;
+    }
+
+    float fastGainToDb (float lin)
+    {
+        return 6.0205999f * fastLog2 (max (1.0e-6f, lin));
+    }
+
+    float fastDbToGain (float db)
+    {
+        if (db <= -100.0f) return 0.0f;
+        return fastExp2 (db * 0.166096405f);
+    }
+
+    float fastSin01 (float ph01)
+    {
+        let p = ph01 - floor (ph01);
+        let x = (p < 0.5f) ? (4.0f * p - 1.0f) : (3.0f - 4.0f * p);
+        let s = (p < 0.5f) ? (1.0f - x * x) : (x * x - 1.0f);
+        return s * (0.775f + 0.225f * abs (s));
+    }
+
+    float fastTanHalf (float rad)
+    {
+        let x  = clamp (rad, 0.0f, 1.38f);
+        let x2 = x * x;
+        let x4 = x2 * x2;
+        return x * (945.0f - 105.0f * x2 + x4) / (945.0f - 420.0f * x2 + 15.0f * x4);
+    }
+
+    float syncDivToHz (int divIdx, float bpm)
+    {
+        let b = SYNC_BEATS.at (clamp (divIdx, 0, 12));
+        let bps = clamp (bpm, 20.0f, 320.0f) * (1.0f / 60.0f);
+        return bps / b;
+    }
+
+    struct PortalModulator
+    {
+        float64 phase;
+        float   invSampleRate;
+        int     rngState;
+        float   shValue;
+        float   shSmooth;
+        float   envState;
+        float   humOffset;
+        float   attAlpha;
+        float   relAlpha;
+
+        void prepare (float64 fs, int seed)
+        {
+            let sr = max (8000.0, fs);
+            this.invSampleRate = float (1.0 / sr);
+            this.phase         = 0.0;
+            this.rngState      = (seed == 0) ? 0x19283745 : seed;
+            this.shValue       = 0.0f;
+            this.shSmooth      = 0.0f;
+            this.envState      = 0.0f;
+            this.humOffset     = 0.0f;
+            this.attAlpha      = float (1.0 - exp (-1.0 / (0.008 * sr)));
+            this.relAlpha      = float (1.0 - exp (-1.0 / (0.140 * sr)));
+        }
+
+        float nextRandBipolar()
+        {
+            var x = this.rngState;
+            if (x == 0) x = 0x19283745;
+            x ^= x << 13;
+            x ^= x >>> 17;
+            x ^= x << 5;
+            this.rngState = x;
+            return float ((x >>> 8) & 0xFFFFFF) * (1.0f / 8388607.5f) - 1.0f;
+        }
+
+        // shape: 0=Sine, 1=Triangle, 2=RampUp, 3=RampDn, 4=EnvFollow, 5=S&H Step
+        // Returns bipolar [-1.0, +1.0]
+        float tick (int shape, float rateHz, float humanize, float<2> audioIn)
+        {
+            let peak = max (abs (audioIn[0]), abs (audioIn[1]));
+            let ea = (peak > this.envState) ? this.attAlpha : this.relAlpha;
+            this.envState += (peak - this.envState) * ea;
+
+            let effRate = clamp (rateHz * (1.0f + this.humOffset * humanize * 0.35f), 0.02f, 40.0f);
+            this.phase += float64 (effRate) * float64 (this.invSampleRate);
+            if (this.phase >= 1.0)
+            {
+                this.phase -= floor (this.phase);
+                this.shValue   = this.nextRandBipolar();
+                this.humOffset = this.nextRandBipolar();
+            }
+
+            let ph = float (this.phase);
+            var out = 0.0f;
+
+            if (shape == 0)      out = fastSin01 (ph);
+            else if (shape == 1) out = 1.0f - 4.0f * abs (ph - 0.5f);
+            else if (shape == 2) out = ph * 2.0f - 1.0f;
+            else if (shape == 3) out = 1.0f - ph * 2.0f;
+            else if (shape == 4) out = clamp (this.envState * 3.0f, 0.0f, 1.0f) * 2.0f - 1.0f;
+            else                 out = this.shValue;
+
+            if (humanize > 0.001f && shape != 4)
+            {
+                out = clamp (out + this.humOffset * humanize * 0.18f, -1.0f, 1.0f);
+            }
+            return out;
+        }
+    }
+
+    struct MasterBusChain
+    {
+        float    invSampleRate;
+        float    sampleRate;
+        float<2> hpIc1; float<2> hpIc2;
+        float<2> lpIc1; float<2> lpIc2;
+        float    compEnv;
+        float    attAlpha;
+        float    relAlpha;
+        float    lastAttMs;
+        float    lastRelMs;
+
+        void prepare (float64 fs)
+        {
+            let sr = max (8000.0, fs);
+            this.sampleRate    = float (sr);
+            this.invSampleRate = float (1.0 / sr);
+            this.hpIc1 = 0.0f; this.hpIc2 = 0.0f;
+            this.lpIc1 = 0.0f; this.lpIc2 = 0.0f;
+            this.compEnv   = 0.0f;
+            this.lastAttMs = -1.0f;
+            this.lastRelMs = -1.0f;
+            this.setCompTimes (8.0f, 120.0f);
+        }
+
+        void setCompTimes (float attMs, float relMs)
+        {
+            let a = clamp (attMs, 0.5f, 150.0f);
+            let r = clamp (relMs, 15.0f, 1000.0f);
+            if (abs (a - this.lastAttMs) > 0.05f)
+            {
+                let sec = a * 0.001f;
+                let w   = this.invSampleRate / sec;
+                this.attAlpha  = clamp (w / (1.0f + w), 0.00001f, 0.99f);
+                this.lastAttMs = a;
+            }
+            if (abs (r - this.lastRelMs) > 0.05f)
+            {
+                let sec = r * 0.001f;
+                let w   = this.invSampleRate / sec;
+                this.relAlpha  = clamp (w / (1.0f + w), 0.00001f, 0.99f);
+                this.lastRelMs = r;
+            }
+        }
+
+        float<2> tick (float<2> x, float hpHz, float lpHz, bool compOn, float threshDb, float ratio, float attMs, float relMs, float makeupDb)
+        {
+            var sig = x;
+
+            // Master HP SVF
+            if (hpHz > 22.0f)
+            {
+                let g  = fastTanHalf (3.14159265f * clamp (hpHz * this.invSampleRate, 0.0002f, 0.42f));
+                let k  = 1.41421356f;
+                let a1 = 1.0f / (1.0f + g * (g + k));
+                let a2 = g * a1;
+                let a3 = g * a2;
+                let v3 = sig - this.hpIc2;
+                let v1 = this.hpIc1 * a1 + v3 * a2;
+                let v2 = this.hpIc2 + this.hpIc1 * a2 + v3 * a3;
+                this.hpIc1 = v1 * 2.0f - this.hpIc1;
+                this.hpIc2 = v2 * 2.0f - this.hpIc2;
+                sig = sig - v1 * k - v2;
+            }
+
+            // Master LP SVF
+            if (lpHz < 19500.0f)
+            {
+                let g  = fastTanHalf (3.14159265f * clamp (lpHz * this.invSampleRate, 0.0002f, 0.42f));
+                let k  = 1.41421356f;
+                let a1 = 1.0f / (1.0f + g * (g + k));
+                let a2 = g * a1;
+                let a3 = g * a2;
+                let v3 = sig - this.lpIc2;
+                let v1 = this.lpIc1 * a1 + v3 * a2;
+                let v2 = this.lpIc2 + this.lpIc1 * a2 + v3 * a3;
+                this.lpIc1 = v1 * 2.0f - this.lpIc1;
+                this.lpIc2 = v2 * 2.0f - this.lpIc2;
+                sig = v2;
+            }
+
+            // Master Soft-Knee Stereo Compressor
+            if (compOn)
+            {
+                this.setCompTimes (attMs, relMs);
+                let det = max (abs (sig[0]), abs (sig[1]));
+                let a   = (det > this.compEnv) ? this.attAlpha : this.relAlpha;
+                this.compEnv += (det - this.compEnv) * a;
+
+                let envDb = fastGainToDb (this.compEnv);
+                let over  = envDb - threshDb;
+                let r     = max (1.0f, ratio);
+                let slope = 1.0f - (1.0f / r);
+                var grDb  = 0.0f;
+
+                // 6 dB soft knee
+                if (over > -3.0f && over < 3.0f)
+                {
+                    let u = over + 3.0f;
+                    grDb  = -slope * (u * u) * (1.0f / 12.0f);
+                }
+                else if (over >= 3.0f)
+                {
+                    grDb = -slope * over;
+                }
+
+                let compGain = fastDbToGain (grDb + makeupDb);
+                sig *= compGain;
+            }
+
+            return sig;
+        }
+    }
+}

@@ -1,0 +1,96 @@
+// ============================================================================
+// libcmajor Definitive Fast DSP Library :: Noise & Deterministic PRNG
+// File      : src-cmajor.library/dsp/noise_prng.cmajor
+// Namespace : libcmajor::dsp::noise
+// Purpose   : Zero-division LCG, Xorshift32, stateless hash, & Kellet pink.
+// ============================================================================
+
+namespace libcmajor::dsp::noise
+{
+    // ------------------------------------------------------------------------
+    // 1. Stateless Deterministic Hash -> [0.0, 1.0]
+    //    Use for : Per-voice analog drift, per-step velocity/timing humanize.
+    // ------------------------------------------------------------------------
+    float hash01 (int a, int b)
+    {
+        var x = (a + 1) * 747796405 + (b + 1) * 1597334677;
+        x ^= x >>> 16;
+        x *= 1103515245;
+        x ^= x >>> 13;
+        x *= 1664525;
+        x ^= x >>> 16;
+        return float (x & 0x7fffffff) * (1.0f / 2147483647.0f);
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Fast 32-bit LCG PRNG (Numerical Recipes constants)
+    // ------------------------------------------------------------------------
+    struct LcgRng
+    {
+        int state;
+
+        void seed (int s) { this.state = (s == 0) ? 0x13579bdf : s; }
+
+        // Returns uniform float in [-1.0, +1.0]
+        float nextBipolar()
+        {
+            this.state = this.state * 1664525 + 1013904223;
+            return float ((this.state >>> 16) & 0x7FFF) * (1.0f / 16383.5f) - 1.0f;
+        }
+
+        // Returns uniform float in [0.0, 1.0]
+        float next01()
+        {
+            this.state = this.state * 1664525 + 1013904223;
+            return float ((this.state >>> 16) & 0x7FFF) * (1.0f / 32767.0f);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Xorshift32 PRNG (Zero multiplications! High statistical quality)
+    // ------------------------------------------------------------------------
+    struct Xorshift32
+    {
+        int state;
+
+        void seed (int s) { this.state = (s == 0) ? 0x2468ace1 : s; }
+
+        int nextInt()
+        {
+            var x = this.state;
+            if (x == 0) x = 0x2468ace1;
+            x ^= x << 13;
+            x ^= x >>> 17;
+            x ^= x << 5;
+            this.state = x;
+            return x;
+        }
+
+        float nextBipolar()
+        {
+            let v = this.nextInt();
+            return float ((v >>> 8) & 0xFFFFFF) * (1.0f / 8388607.5f) - 1.0f;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Paul Kellet Economy 3-Stage Pink Noise Filter (-3 dB/oct, +-0.5 dB)
+    //    Feed uniform white noise in [-1, 1] -> returns ~[-1, 1] pink noise.
+    // ------------------------------------------------------------------------
+    struct PinkNoiseFilter
+    {
+        float b0;
+        float b1;
+        float b2;
+
+        void reset() { this.b0 = 0.0f; this.b1 = 0.0f; this.b2 = 0.0f; }
+
+        float tick (float white)
+        {
+            this.b0 = 0.99765f * this.b0 + white * 0.0990460f;
+            this.b1 = 0.96300f * this.b1 + white * 0.2965164f;
+            this.b2 = 0.57000f * this.b2 + white * 1.0526913f;
+            return (this.b0 + this.b1 + this.b2 + white * 0.1848f) * 0.22f;
+        }
+    }
+}

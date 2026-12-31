@@ -1,0 +1,133 @@
+// ============================================================================
+// libcmajor Definitive Fast DSP Library :: Oscillators & Modal Resonators
+// File      : src-cmajor.library/dsp/oscillators.cmajor
+// Namespace : libcmajor::dsp::osc
+// Purpose   : Anti-aliased PolyBLEP oscillators and damped complex-phasor
+//             modal resonators (zero trig in audio loops!).
+// ============================================================================
+
+namespace libcmajor::dsp::osc
+{
+    // ------------------------------------------------------------------------
+    // 1. 2-Sample Polynomial Band-Limited Step (PolyBLEP) Residual
+    //    t  : normalized phase in [0, 1)
+    //    dt : phase increment = freq / sampleRate (0 < dt < 0.5)
+    // ------------------------------------------------------------------------
+    float polyBlep (float t, float dt)
+    {
+        if (t < dt)
+        {
+            let x = t / dt;
+            return x + x - x * x - 1.0f;
+        }
+        if (t > 1.0f - dt)
+        {
+            let x = (t - 1.0f) / dt;
+            return x * x + x + x + 1.0f;
+        }
+        return 0.0f;
+    }
+
+    float64 polyBlep64 (float64 t, float64 dt)
+    {
+        if (t < dt)
+        {
+            let x = t / dt;
+            return x + x - x * x - 1.0;
+        }
+        if (t > 1.0 - dt)
+        {
+            let x = (t - 1.0) / dt;
+            return x * x + x + x + 1.0;
+        }
+        return 0.0;
+    }
+
+    // Band-limited sawtooth in [-1, 1] (pass float64 phase accumulator cast to float)
+    float polyBlepSaw (float ph, float dt)
+    {
+        return (2.0f * ph - 1.0f) - polyBlep (ph, dt);
+    }
+
+    // Band-limited variable pulse wave in [-1, 1], pw in [0.05, 0.95]
+    float polyBlepPulse (float ph, float dt, float pw)
+    {
+        let raw = (ph < pw) ? 1.0f : -1.0f;
+        var p2  = ph - pw;
+        if (p2 < 0.0f) p2 += 1.0f;
+        return raw + polyBlep (ph, dt) - polyBlep (p2, dt);
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Damped Complex-Phasor Modal Resonator (Exact Exponential Decay!)
+    //    Call tune() on note-on / init; call tick() per sample in loop {}.
+    //    Cost    : 4 muls + 2 adds per sample, ZERO trig/exp in loop!
+    //    Use for : Timpani, harp, marimba, bells, body resonances, percussion.
+    // ------------------------------------------------------------------------
+    struct ModalResonator
+    {
+        float64 x;
+        float64 y;
+        float64 rotationX;
+        float64 rotationY;
+        float   radiation;
+
+        void reset()
+        {
+            this.x = 0.0;
+            this.y = 0.0;
+        }
+
+        // Control-rate setup (call in init() or noteOn)
+        void tune (float64 hz, float64 decaySeconds, float64 samplePeriod)
+        {
+            let cycles = hz * samplePeriod;
+            let angle  = 6.283185307179586 * cycles;
+            let radius = exp (-samplePeriod / max (0.0005, decaySeconds));
+            this.rotationX = radius * cos (angle);
+            this.rotationY = radius * sin (angle);
+            // Smooth anti-Nyquist fadeout between 0.42*fs and 0.48*fs
+            this.radiation = float (clamp ((0.48 - cycles) / 0.06, 0.0, 1.0));
+        }
+
+        void excite (float64 impulse)
+        {
+            this.x += impulse;
+        }
+
+        float tick()
+        {
+            let nx = this.x * this.rotationX - this.y * this.rotationY;
+            let ny = this.x * this.rotationY + this.y * this.rotationX;
+            this.x = nx;
+            this.y = ny;
+            return float (ny) * this.radiation;
+        }
+
+        bool isActive (float64 threshold)
+        {
+            return (this.x * this.x + this.y * this.y) > (threshold * threshold);
+        }
+
+        bool isActive() { return this.isActive (1.0e-7); }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. float64 Phase Accumulator (Prevents float32 pitch drift over hours)
+    // ------------------------------------------------------------------------
+    struct PhaseAccum64
+    {
+        float64 phase;
+
+        void reset() { this.phase = 0.0; }
+        void reset (float64 startPhase) { this.phase = startPhase; }
+
+        float64 step (float64 increment)
+        {
+            let cur = this.phase;
+            this.phase += increment;
+            if (this.phase >= 1.0) this.phase -= floor (this.phase);
+            return cur;
+        }
+    }
+}

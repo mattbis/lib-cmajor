@@ -1,0 +1,180 @@
+// ============================================================================
+// libcmajor Definitive Fast Math Library :: Trigonometry & Phasors
+// File      : src-cmajor.library/math/fast_trig.cmajor
+// Namespace : libcmajor::math::trig
+// Purpose   : Zero-transcendental audio-rate trig & quadrature oscillators.
+//             NEVER call std sin()/cos()/tan() inside audio-rate loop {}.
+// ============================================================================
+
+namespace libcmajor::math::trig
+{
+    const float   PI_F      = 3.14159265358979323846f;
+    const float   TWO_PI_F  = 6.28318530717958647692f;
+    const float64 PI_D      = 3.14159265358979323846;
+    const float64 TWO_PI_D  = 6.28318530717958647692;
+
+    // ------------------------------------------------------------------------
+    // 1. Parabolic Fast Sine/Cosine on normalized phase [0, 1) -> [-1, 1]
+    //    Cost    : ~5 FMAs, 0 transcendentals, 0 LUT memory.
+    //    Error   : max abs error ~0.00109 (-59 dB THD).
+    //    Use for : LFOs, chorus/flanger modulation, vibrato, pan modulation.
+    // ------------------------------------------------------------------------
+    float fastSin01 (float ph01)
+    {
+        let x = (ph01 - floor (ph01)) * 2.0f - 1.0f; // [-1, 1]
+        let y = -4.0f * x * (1.0f - abs (x));        // +sin(2*pi*ph01)
+        return y * (0.225f * abs (y) + 0.775f);
+    }
+
+    float fastCos01 (float ph01)
+    {
+        return fastSin01 (ph01 + 0.25f);
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Audio-Grade 9th-Order Minimax Cosine/Sine on normalized phase [0, 1)
+    //    Cost    : 5 multiplies + 4 adds (Horner form), 0 transcendentals.
+    //    Error   : max abs error < 1.5e-6 (< -116 dB) -> clean audio carrier!
+    //    Use for : FM synthesis, additive partials, orchestral carriers, AM/RM.
+    // ------------------------------------------------------------------------
+    float cycleCos (float64 cycles)
+    {
+        let wrapped = cycles - floor (cycles);
+        let x = float (abs (wrapped - 0.5) - 0.25) * 6.28318530718f;
+        let x2 = x * x;
+        return x * (1.0f + x2 * (-0.16666657f + x2 * (0.00833296f + x2 * (-0.00019807f + x2 * 0.00000260f))));
+    }
+
+    float cycleSin (float64 cycles)
+    {
+        return cycleCos (cycles - 0.25);
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Fast Padé [5/4] Tangent on x in [0, 1.38] radians (fc <= 0.44 * fs)
+    //    Cost    : 5 multiplies + 1 divide, 0 transcendentals.
+    //    Error   : < 0.002% across [0, 1.35] rad (0 Hz .. 0.43 * fs!).
+    //    Use for : Audio-rate modulated TPT SVF coefficient g = tan(pi * fc / fs).
+    // ------------------------------------------------------------------------
+    float fastTanHalf (float rad)
+    {
+        let x  = clamp (rad, 0.0f, 1.38f);
+        let x2 = x * x;
+        let x4 = x2 * x2;
+        return x * (945.0f - 105.0f * x2 + x4) / (945.0f - 420.0f * x2 + 15.0f * x4);
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. 256-Point Precomputed Sine Lookup Table (Linear Interpolation)
+    //    Call init() ONCE inside processor init(); call sample() in loop {}.
+    //    Error   : max abs error ~7.5e-5 (-82 dB).
+    // ------------------------------------------------------------------------
+    struct SinLut256
+    {
+        float[256] table;
+
+        void prepare()
+        {
+            for (wrap<256> i)
+                this.table[i] = float (sin (TWO_PI_D * float64 (int (i)) / 256.0));
+        }
+
+        float sample (float ph01)
+        {
+            let p  = (ph01 - floor (ph01)) * 256.0f;
+            let i0 = int (floor (p));
+            let f  = p - float (i0);
+            let a  = this.table[wrap<256> (i0)];
+            let b  = this.table[wrap<256> (i0 + 1)];
+            return a + (b - a) * f;
+        }
+
+        float sampleCos (float ph01)
+        {
+            return this.sample (ph01 + 0.25f);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. 256-Point Precomputed Tangent LUT for TPT Filter Cutoff Sweeps
+    //    Call init(sampleRate, maxHz) ONCE in init(); call lookup(hz) in loop {}.
+    // ------------------------------------------------------------------------
+    struct TanLut256
+    {
+        float[256] table;
+        float maxHz;
+        float invMaxHz;
+
+        void prepare (float64 sampleRate, float maxCutoffHz)
+        {
+            let nyqSafe = float (sampleRate * 0.44);
+            this.maxHz = min (max (maxCutoffHz, 20.0f), nyqSafe);
+            this.invMaxHz = 255.0f / this.maxHz;
+            for (wrap<256> i)
+            {
+                let hz = max (1.0, float64 (int (i)) * (float64 (this.maxHz) / 255.0));
+                this.table[i] = float (tan (PI_D * hz / max (1000.0, sampleRate)));
+            }
+        }
+
+        float lookup (float hz)
+        {
+            let pos = clamp (hz, 0.0f, this.maxHz) * this.invMaxHz;
+            let i0  = clamp (int (floor (pos)), 0, 254);
+            let f   = pos - float (i0);
+            let a   = this.table[wrap<256> (i0)];
+            let b   = this.table[wrap<256> (i0 + 1)];
+            return a + (b - a) * f;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. Quadrature Complex-Phasor Oscillator (Exact sin + cos simultaneously)
+    //    Cost    : 4 multiplies + 2 adds per sample, 0 trig in loop!
+    //    Includes branchless Newton amplitude renormalization every tick or block.
+    // ------------------------------------------------------------------------
+    struct QuadratureOsc
+    {
+        float64 x;
+        float64 y;
+        float64 rotC;
+        float64 rotS;
+        int     renormCount;
+
+        void reset()
+        {
+            this.x = 1.0;
+            this.y = 0.0;
+            this.renormCount = 0;
+        }
+
+        // Call in init() or event handler (control-rate)
+        void setFrequency (float64 hz, float64 sampleRate)
+        {
+            let w = TWO_PI_D * clamp (hz / max (1000.0, sampleRate), 0.0, 0.49);
+            this.rotC = cos (w);
+            this.rotS = sin (w);
+        }
+
+        // Returns float<2>(cos, sin)
+        float<2> tick()
+        {
+            let nx = this.x * this.rotC - this.y * this.rotS;
+            let ny = this.x * this.rotS + this.y * this.rotC;
+            this.x = nx;
+            this.y = ny;
+
+            // Periodic Newton 1/sqrt(r^2) stabilization every 64 samples (zero sqrt!)
+            this.renormCount++;
+            if (this.renormCount >= 64)
+            {
+                this.renormCount = 0;
+                let r2 = this.x * this.x + this.y * this.y;
+                let corr = 1.5 - 0.5 * r2;
+                this.x *= corr;
+                this.y *= corr;
+            }
+            return float<2> (float (this.x), float (this.y));
+        }
+    }
+}

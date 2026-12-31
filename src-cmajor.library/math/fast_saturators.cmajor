@@ -1,0 +1,102 @@
+// ============================================================================
+// libcmajor Definitive Fast Math Library :: Saturators & Waveshapers
+// File      : src-cmajor.library/math/fast_saturators.cmajor
+// Namespace : libcmajor::math::sat
+// Purpose   : Zero-transcendental tanh, soft-clip, op-amp, and wavefolders.
+//             NEVER call tanh() or sin() for waveshaping inside loop {}.
+// ============================================================================
+
+namespace libcmajor::math::sat
+{
+    // ------------------------------------------------------------------------
+    // 1. Rational Soft-Clipper: x / (1 + |x|)
+    //    Cost    : 1 abs + 1 add + 1 div. C^1 smooth, f'(0)=1, bounded (-1, 1).
+    //    Use for : Feedback loop safety, bus glue, ultra-cheap limiter.
+    // ------------------------------------------------------------------------
+    float softClip (float x)
+    {
+        return x / (1.0f + abs (x));
+    }
+
+    float<2> softClipStereo (float<2> x)
+    {
+        return float<2> (x[0] / (1.0f + abs (x[0])),
+                         x[1] / (1.0f + abs (x[1])));
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Fast Padé [3/2] Tanh Approximation
+    //    Cost    : 3 muls + 2 adds + 1 div + clamp.
+    //    Error   : max abs error ~0.024 vs std tanh() (exact +-1 at |x| >= 3).
+    //    Use for : Ladder filters, console drive, drum saturation, amp stages.
+    // ------------------------------------------------------------------------
+    float fastTanh (float x)
+    {
+        let xc = clamp (x, -3.0f, 3.0f);
+        let x2 = xc * xc;
+        return xc * (27.0f + x2) / (27.0f + 9.0f * x2);
+    }
+
+    float<2> fastTanhStereo (float<2> x)
+    {
+        return float<2> (fastTanh (x[0]), fastTanh (x[1]));
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. High-Accuracy Padé [7/6] Tanh Approximation (Lambert continued fraction)
+    //    Cost    : 7 muls + 6 adds + 1 div + clamp.
+    //    Error   : max abs error < 0.0002 vs std tanh() across all real x!
+    //    Use for : Precision analog modeling where exact tanh harmonics matter.
+    // ------------------------------------------------------------------------
+    float fastTanhAccurate (float x)
+    {
+        let xc = clamp (x, -4.97f, 4.97f);
+        let x2 = xc * xc;
+        let num = xc * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2)));
+        let den = 135135.0f + x2 * (62370.0f + x2 * (3150.0f + 28.0f * x2));
+        return clamp (num / den, -1.0f, 1.0f);
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Division-Free Cubic Soft Clipper (C^1, reaches +-1 at |x| = 1.5)
+    //    Cost    : 2 muls + 1 add + clamp (ZERO divisions!).
+    //    Input scaled so f'(0) = 1: y = x - (4/27)*x^3 on [-1.5, 1.5].
+    // ------------------------------------------------------------------------
+    float cubicSoftClip (float x)
+    {
+        let xc = clamp (x, -1.5f, 1.5f);
+        return xc - 0.14814815f * xc * xc * xc;
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. Asymmetric NJM4558-Style Op-Amp Warmth (even + odd harmonics)
+    //    drive in [0.0, 1.0]. Bypassed transparently when drive <= 0.001.
+    // ------------------------------------------------------------------------
+    float opAmpDrive (float x, float drive)
+    {
+        if (drive <= 0.001f) return x;
+        let g = 1.0f + drive * 3.5f;
+        let s = x * g;
+        let asym = s + 0.06f * drive * s * s;
+        let y = asym / (1.0f + 0.55f * abs (asym));
+        return y / (1.0f + drive * 1.45f);
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. Branchless Triangle Wavefolder (Buchla/West-Coast fold without sin!)
+    //    Maps arbitrary real x smoothly back into [-1, 1] via reflections.
+    // ------------------------------------------------------------------------
+    float wavefoldTriangle (float x)
+    {
+        let q = 0.25f * x + 0.25f;
+        return 4.0f * abs (q - floor (q + 0.5f)) - 1.0f;
+    }
+
+    // ------------------------------------------------------------------------
+    // 7. Hard Clipper
+    // ------------------------------------------------------------------------
+    float hardClip (float x)
+    {
+        return clamp (x, -1.0f, 1.0f);
+    }
+}

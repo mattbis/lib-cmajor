@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// ============================================================================
+// libcmajor DSP Library :: StarChild2-Inspired Prime-Tap Cloud Engine
+// File      : src-cmajor.library/dsp/star_cloud.cmajor
+// Namespace : libcmajor::dsp::starcloud
+// Purpose   : Expanded StarChild prime-tap granular cloud with SR-invariant
+//             192kHz-ready pow2 stereo buffer, hypervibrato, Groove Wear,
+//             Star Grit quantization, feedback loop, and freeze.
+//             Zero transcendentals in audio-rate tick().
+// ============================================================================
+
+namespace libcmajor::dsp::starcloud
+{
+    let CLOUD_BUF_SIZE = 131072; // 2^17 -> ~1.36s @ 96kHz, ~0.68s @ 192kHz
+    let CLOUD_BUF_MASK = CLOUD_BUF_SIZE - 1;
+    let MAX_PRIMES     = 240;
+
+    struct StarCloudParams
+    {
+        float sustain;      // 0..1 (tap time span)
+        float primesNorm;   // 0..1 (7..240 prime taps)
+        float stereoSpread; // 0..1
+        int   stereoMode;   // 0=Mono Sum, 1=True Stereo, 2=Cross Ping-Pong
+        float driftDepth;   // 0..1 (hypervibrato depth)
+        float driftRateHz;  // 0.05..12.0 Hz
+        float grooveWear;   // 0..1 (StarChild derivative wear/air)
+        float starGrit;     // 0..1 (StarChild integer tap truncation grit)
+        float feedback;     // 0..0.92
+        float dampHz;       // 600..18000 Hz
+        bool  freeze;       // freeze buffer writes
+    }
+
+    struct StarCloudEngine
+    {
+        float<2>[CLOUD_BUF_SIZE] buf;
+        int writePos;
+
+        int[MAX_PRIMES]   primes;
+        float[MAX_PRIMES] tapPanL;
+        float[MAX_PRIMES] tapPanR;
+        float[MAX_PRIMES] padGainLut; // precomputed 1 / (range * sqrt(range)) style loudness norm
+
+        float64 sampleRate;
+        float   invSampleRate;
+        float64 driftPhase;
+
+        float<2> fbState;
+        float<2> dampZ;
+        float<2> wearPrev;
+        float<2> wearLpZ;
+        float<2> dcX1;
+        float<2> dcY1;
+        float    dcR;
+
+        void prepare (float64 fs)
+        {
+            this.sampleRate    = max (8000.0, fs);
+            this.invSampleRate = float (1.0 / this.sampleRate);
+            this.writePos      = 0;
+            this.driftPhase    = 0.0;
+            this.fbState       = 0.0f;
+            this.dampZ         = 0.0f;
+            this.wearPrev      = 0.0f;
+            this.wearLpZ       = 0.0f;
+            this.dcX1          = 0.0f;
+            this.dcY1          = 0.0f;
+            this.dcR           = float (1.0 - (6.283185307179586 * 14.0 / this.sampleRate));
+
+            // Generate first 240 primes >= 11 (11 .. 1523)
+            var count = 0;
+            var cand  = 11;
+            while (count < MAX_PRIMES)
+            {
+                var isPrime = true;
+                for (int k = 2; k * k <= cand; ++k)
+                {
+                    if ((cand / k) * k == cand) { isPrime = false; break; }
+                }
+                if (isPrime)
+                {
+                    this.primes.at (count) = cand;
+                    let slot = cand - (cand / 10) * 10;
+                    if (slot == 1)      { this.tapPanL.at (count) = 0.0f;  this.tapPanR.at (count) = 1.0f; }
+                    else if (slot == 3) { this.tapPanL.at (count) = 0.25f; this.tapPanR.at (count) = 0.75f; }
+                    else if (slot == 7) { this.tapPanL.at (count) = 0.75f; this.tapPanR.at (count) = 0.25f; }
+                    else                { this.tapPanL.at (count) = 1.0f;  this.tapPanR.at (count) = 0.0f; }
+                    count++;
+                }
+                cand += 2;
+            }
+
+            for (int i = 0; i < MAX_PRIMES; ++i)
+            {
+                let n = float64 (i + 1);
+                // Smooth perceptual loudness normalization across 1..240 active taps
+                this.padGainLut.at (i) = float (1.35 / sqrt (n));
+            }
+        }
+
+        void reset()
+        {
+            this.fbState  = 0.0f;
+            this.dampZ    = 0.0f;
+            this.wearPrev = 0.0f;
+            this.wearLpZ  = 0.0f;
+            this.dcX1     = 0.0f;
+            this.dcY1     = 0.0f;
+        }
+
+        float fastOnePoleAlpha (float hz)
+        {
+            let w = clamp (6.283185307f * hz * this.invSampleRate, 0.0001f, 3.0f);
+            return w / (1.0f + w);
+        }
+
+        float<2> readLinear (float delaySamples)
+        {
+            let d  = clamp (delaySamples, 1.0f, float (CLOUD_BUF_SIZE - 4));
+            let di = int (floor (d));
+            let f  = d - float (di);
+            let i0 = (this.writePos - di) & CLOUD_BUF_MASK;
+            let i1 = (i0 - 1) & CLOUD_BUF_MASK;
+            let a  = this.buf.at (i0);
+            let b  = this.buf.at (i1);
+            return a + (b - a) * f;
+        }
+
+        float<2> tick (float<2> sigIn, const StarCloudParams& p)
+        {
+            let primeCount = clamp (int (p.primesNorm * p.primesNorm * float (MAX_PRIMES - 7)) + 7, 1, MAX_PRIMES);
+            let maxPrime   = float (this.primes.at (primeCount - 1));
+            let fs         = float (this.sampleRate);
+
+            // SR-invariant physical time window (24 ms .. 560 ms)
+            let spanSec      = 0.024f + p.sustain * p.sustain * 0.536f;
+            let maxSpanSamp  = min (spanSec * fs, float (CLOUD_BUF_SIZE - 6144));
+            let scaleSamples = maxSpanSamp / max (11.0f, maxPrime);
+
+            // Write incoming audio + damped feedback into stereo pow2 ring buffer (unless frozen)
+            if (! p.freeze)
+            {
+                var feed = sigIn;
+                if (p.stereoMode == 0)
+                {
+                    let m = (sigIn[0] + sigIn[1]) * 0.5f;
+                    feed = float<2> (m, m);
+                }
+                else if (p.stereoMode == 2)
+                {
+                    // Cross-inject slightly on write for ping-pong stereo cloud
+                    feed = float<2> (sigIn[0] * 0.85f + sigIn[1] * 0.15f,
+                                     sigIn[1] * 0.85f + sigIn[0] * 0.15f);
+                }
+
+                let fbAmt = clamp (p.feedback, 0.0f, 0.92f);
+                let dampA = this.fastOnePoleAlpha (clamp (p.dampHz, 400.0f, 18000.0f));
+                this.dampZ += (this.fbState - this.dampZ) * dampA;
+
+                // Rational soft-clip prevents runaway oscillation
+                let fbSafe = float<2> (
+                    this.dampZ[0] / (1.0f + abs (this.dampZ[0]) * 0.65f),
+                    this.dampZ[1] / (1.0f + abs (this.dampZ[1]) * 0.65f)
+                );
+
+                let wr = feed + fbSafe * fbAmt;
+                this.writePos = (this.writePos + 1) & CLOUD_BUF_MASK;
+                this.buf.at (this.writePos) = wr;
+            }
+
+            // Advance hypervibrato master clock
+            this.driftPhase += float64 (clamp (p.driftRateHz, 0.02f, 16.0f)) * float64 (this.invSampleRate);
+            if (this.driftPhase >= 1.0) this.driftPhase -= floor (this.driftPhase);
+            let masterPh = float (this.driftPhase);
+
+            let driftMaxSamp = p.driftDepth * 0.018f * fs; // up to +-18ms staggered pitch drift
+            let invCount     = 1.0f / float (primeCount);
+            let spread       = clamp (p.stereoSpread, 0.0f, 1.0f);
+
+            var sumL = 0.0f;
+            var sumR = 0.0f;
+
+            // Accumulate prime constellation taps
+            for (int i = 0; i < MAX_PRIMES; ++i)
+            {
+                if (i >= primeCount) break;
+
+                // Staggered triangle hypervibrato per prime tap (zero trig!)
+                var dOff = 0.0f;
+                if (driftMaxSamp > 0.001f)
+                {
+                    let tapPh = masterPh + float (i) * invCount * 2.0f;
+                    let ph01  = tapPh - floor (tapPh);
+                    let tri   = 1.0f - 4.0f * abs (ph01 - 0.5f); // [-1, +1]
+                    dOff      = (0.5f + 0.5f * tri) * driftMaxSamp;
+                }
+
+                let tapDelay = float (this.primes.at (i)) * scaleSamples + dOff;
+                let s        = this.readLinear (tapDelay);
+
+                let baseL = this.tapPanL.at (i);
+                let baseR = this.tapPanR.at (i);
+                let wL    = 0.5f + (baseL - 0.5f) * spread;
+                let wR    = 0.5f + (baseR - 0.5f) * spread;
+
+                if (p.stereoMode == 2 && (i & 1) == 1)
+                {
+                    sumL += s[1] * wL;
+                    sumR += s[0] * wR;
+                }
+                else
+                {
+                    sumL += s[0] * wL;
+                    sumR += s[1] * wR;
+                }
+            }
+
+            let pad = this.padGainLut.at (primeCount - 1);
+            var wet = float<2> (sumL * pad, sumR * pad);
+
+            // StarChild integer-tap grit quantization (smooth blend)
+            if (p.starGrit > 0.002f)
+            {
+                let steps = 4096.0f - p.starGrit * 3960.0f; // 4096 down to 136 steps
+                let invSteps = 1.0f / steps;
+                let q = float<2> (floor (wet[0] * steps) * invSteps,
+                                  floor (wet[1] * steps) * invSteps);
+                wet += (q - wet) * p.starGrit;
+            }
+
+            // SR-invariant StarChild Groove Wear (derivative air/slew texture)
+            if (p.grooveWear > 0.002f)
+            {
+                let wearHz    = 1400.0f + p.primesNorm * 14000.0f;
+                let wearAlpha = this.fastOnePoleAlpha (wearHz);
+                let diff      = wet - this.wearPrev;
+                this.wearPrev = wet;
+                this.wearLpZ += (diff - this.wearLpZ) * wearAlpha;
+                let corr      = (diff + this.wearLpZ) * (0.35f * p.grooveWear);
+                wet += corr;
+            }
+
+            // 14 Hz float32/64 AC coupling DC guard + store feedback tap
+            let dcOut = (wet - this.dcX1) + this.dcY1 * this.dcR;
+            this.dcX1 = wet;
+            this.dcY1 = dcOut;
+
+            let safeOut = float<2> (
+                dcOut[0] / (1.0f + abs (dcOut[0]) * 0.25f),
+                dcOut[1] / (1.0f + abs (dcOut[1]) * 0.25f)
+            );
+            this.fbState = safeOut;
+            return safeOut;
+        }
+    }
+}

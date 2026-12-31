@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// ============================================================================
+// libcmajor DSP Library :: Portal-Inspired 7-Mode Stereo FX Slot
+// File      : src-cmajor.library/dsp/portal_fx_slots.cmajor
+// Namespace : libcmajor::dsp::portalfx
+// Purpose   : Single ultra-lean multi-FX slot covering all 7 Portal FX types:
+//             0=Bypass, 1=BitReducer, 2=Chorus, 3=Distortion, 4=SVF Filter,
+//             5=Phaser, 6=PrimeReverb, 7=StereoDelay. Zero hot-path trig/pow.
+// ============================================================================
+
+namespace libcmajor::dsp::portalfx
+{
+    let FX_DELAY_SIZE = 131072; // 2^17 -> ~1.36s @ 96kHz, ~0.68s @ 192kHz
+    let FX_DELAY_MASK = FX_DELAY_SIZE - 1;
+
+    const float[25] FX_POW2_INT = (
+        0.000244140625f, 0.00048828125f, 0.0009765625f, 0.001953125f,
+        0.00390625f,     0.0078125f,     0.015625f,     0.03125f,
+        0.0625f,         0.125f,         0.25f,         0.5f,
+        1.0f,
+        2.0f,            4.0f,           8.0f,          16.0f,
+        32.0f,           64.0f,          128.0f,        256.0f,
+        512.0f,          1024.0f,        2048.0f,       4096.0f
+    );
+
+    float fxExp2 (float x)
+    {
+        let xc = clamp (x, -12.0f, 11.9999f);
+        let fi = floor (xc);
+        let xi = clamp (int (fi) + 12, 0, 24);
+        let xf = xc - fi;
+        let p  = 1.0f + xf * (0.69314718f + xf * (0.24022651f + xf * (0.05550411f + xf * 0.01112220f)));
+        return FX_POW2_INT.at (xi) * p;
+    }
+
+    float fxSin01 (float ph01)
+    {
+        let p = ph01 - floor (ph01);
+        let x = (p < 0.5f) ? (4.0f * p - 1.0f) : (3.0f - 4.0f * p);
+        let s = (p < 0.5f) ? (1.0f - x * x) : (x * x - 1.0f);
+        return s * (0.775f + 0.225f * abs (s));
+    }
+
+    float fxTanHalf (float rad)
+    {
+        let x  = clamp (rad, 0.0f, 1.38f);
+        let x2 = x * x;
+        let x4 = x2 * x2;
+        return x * (945.0f - 105.0f * x2 + x4) / (945.0f - 420.0f * x2 + 15.0f * x4);
+    }
+
+    float fxFastTanh (float x)
+    {
+        let xc = clamp (x, -3.0f, 3.0f);
+        let x2 = xc * xc;
+        return xc * (27.0f + x2) / (27.0f + 9.0f * x2);
+    }
+
+    struct PortalFxSlot
+    {
+        float64 sampleRate;
+        float   invSampleRate;
+
+        // Shared pow2 stereo delay buffer (used by Chorus, StereoDelay)
+        float<2>[FX_DELAY_SIZE] delBuf;
+        int delWrite;
+        float<2> delLpZ;
+        float<2> delHpZ;
+
+        // Bit reducer state
+        float    shAccum;
+        float<2> shHold;
+        float<2> bitToneZ;
+
+        // LFO phase (Chorus & Phaser)
+        float64 lfoPhase;
+
+        // Filter SVF + Envelope Follower
+        float<2> svfIc1;
+        float<2> svfIc2;
+        float    envState;
+        float    envAtt;
+        float    envRel;
+
+        // 6-Stage Stereo Allpass Phaser
+        float<2>[6] apState;
+        float<2>    phFb;
+
+        // 4x4 Hadamard Prime Reverb
+        float[16384] rBuf0; float[16384] rBuf1; float[16384] rBuf2; float[16384] rBuf3;
+        int rWrite;
+        float[4] rDamp;
+        float[4] rLenBase;
+
+        void prepare (float64 fs)
+        {
+            let sr = max (8000.0, fs);
+            this.sampleRate    = sr;
+            this.invSampleRate = float (1.0 / sr);
+            this.delWrite      = 0;
+            this.delLpZ        = 0.0f;
+            this.delHpZ        = 0.0f;
+            this.shAccum       = 0.0f;
+            this.shHold        = 0.0f;
+            this.bitToneZ      = 0.0f;
+            this.lfoPhase      = 0.0;
+            this.svfIc1        = 0.0f;
+            this.svfIc2        = 0.0f;
+            this.envState      = 0.0f;
+            this.envAtt        = float (1.0 - exp (-1.0 / (0.005 * sr)));
+            this.envRel        = float (1.0 - exp (-1.0 / (0.120 * sr)));
+            this.phFb          = 0.0f;
+            this.rWrite        = 0;
+            for (int i = 0; i < 6; ++i) this.apState.at (i) = 0.0f;
+            for (int i = 0; i < 4; ++i) this.rDamp.at (i) = 0.0f;
+
+            // Prime-ms lengths for 4x4 Hadamard reverb
+            this.rLenBase.at (0) = 0.0293f * float (sr);
+            this.rLenBase.at (1) = 0.0379f * float (sr);
+            this.rLenBase.at (2) = 0.0467f * float (sr);
+            this.rLenBase.at (3) = 0.0591f * float (sr);
+        }
+
+        float onePoleAlpha (float hz)
+        {
+            let w = clamp (6.283185307f * hz * this.invSampleRate, 0.0001f, 3.0f);
+            return w / (1.0f + w);
+        }
+
+        float<2> readDelayLinear (float delaySamp)
+        {
+            let d  = clamp (delaySamp, 1.0f, float (FX_DELAY_SIZE - 4));
+            let di = int (floor (d));
+            let f  = d - float (di);
+            let i0 = (this.delWrite - di) & FX_DELAY_MASK;
+            let i1 = (i0 - 1) & FX_DELAY_MASK;
+            let a  = this.delBuf.at (i0);
+            let b  = this.delBuf.at (i1);
+            return a + (b - a) * f;
+        }
+
+        float readRevTap (int ch, float delaySamp)
+        {
+            let d  = clamp (delaySamp, 2.0f, 16380.0f);
+            let di = int (floor (d));
+            let f  = d - float (di);
+            let i0 = (this.rWrite - di) & 16383;
+            let i1 = (i0 - 1) & 16383;
+            if (ch == 0) return this.rBuf0.at (i0) + (this.rBuf0.at (i1) - this.rBuf0.at (i0)) * f;
+            if (ch == 1) return this.rBuf1.at (i0) + (this.rBuf1.at (i1) - this.rBuf1.at (i0)) * f;
+            if (ch == 2) return this.rBuf2.at (i0) + (this.rBuf2.at (i1) - this.rBuf2.at (i0)) * f;
+            return this.rBuf3.at (i0) + (this.rBuf3.at (i1) - this.rBuf3.at (i0)) * f;
+        }
+
+        // p1..p4 are normalized [0, 1] macro controls mapped cleanly per mode:
+        //   1 BitReducer : p1=Bits(16->2), p2=SR Redux, p3=Tone LP, p4=Drive
+        //   2 Chorus     : p1=Rate, p2=Depth, p3=Feedback, p4=Width
+        //   3 Distortion : p1=Drive, p2=Type(Soft|Hard|Fold|Sat), p3=Tone LP, p4=Bias
+        //   4 SVF Filter : p1=Cutoff, p2=Reso, p3=Mode(LP|BP|HP|Notch), p4=Env Follow
+        //   5 Phaser     : p1=Center Freq, p2=Feedback, p3=Rate, p4=Depth
+        //   6 PrimeReverb: p1=Size, p2=Damping, p3=Width, p4=Freeze(>=0.5)
+        //   7 StereoDelay: p1=Time(15..900ms), p2=Feedback, p3=Tone LP, p4=PingPong
+        float<2> tick (float<2> x, int mode, float p1, float p2, float p3, float p4, float mix)
+        {
+            if (mode <= 0 || mix <= 0.0005f) return x;
+
+            var wet = x;
+            let fs  = float (this.sampleRate);
+
+            if (mode == 1) // Bit Reducer
+            {
+                let holdRate = 1.0f + p2 * p2 * 31.0f;
+                let srScale  = fs * (1.0f / 48000.0f);
+                this.shAccum += 1.0f;
+                if (this.shAccum >= holdRate * srScale)
+                {
+                    this.shAccum -= holdRate * srScale;
+                    if (this.shAccum > 2.0f) this.shAccum = 0.0f;
+                    this.shHold = x;
+                }
+                let bits  = 16.0f - p1 * 14.0f;
+                let steps = fxExp2 (bits);
+                let invS  = 1.0f / steps;
+                var q     = float<2> (floor (this.shHold[0] * steps + 0.5f) * invS,
+                                      floor (this.shHold[1] * steps + 0.5f) * invS);
+                if (p4 > 0.01f)
+                {
+                    let g = 1.0f + p4 * 3.0f;
+                    q = float<2> (fxFastTanh (q[0] * g), fxFastTanh (q[1] * g));
+                }
+                let lpHz = 1200.0f + (1.0f - p3) * 16800.0f;
+                this.bitToneZ += (q - this.bitToneZ) * this.onePoleAlpha (lpHz);
+                wet = this.bitToneZ;
+            }
+            else if (mode == 2) // Chorus
+            {
+                let rateHz = 0.1f + p1 * p1 * 7.5f;
+                this.lfoPhase += float64 (rateHz) * float64 (this.invSampleRate);
+                if (this.lfoPhase >= 1.0) this.lfoPhase -= floor (this.lfoPhase);
+                let ph  = float (this.lfoPhase);
+                let lfoL = fxSin01 (ph);
+                let lfoR = fxSin01 (ph + 0.25f + p4 * 0.25f);
+
+                let baseMs = 11.0f;
+                let modMs  = p2 * 8.5f;
+                let dL = (baseMs + lfoL * modMs) * 0.001f * fs;
+                let dR = (baseMs + lfoR * modMs) * 0.001f * fs;
+
+                let tapL = this.readDelayLinear (dL)[0];
+                let tapR = this.readDelayLinear (dR)[1];
+                let fb   = clamp (p3 * 0.72f, 0.0f, 0.72f);
+
+                this.delWrite = (this.delWrite + 1) & FX_DELAY_MASK;
+                this.delBuf.at (this.delWrite) = x + float<2> (tapL, tapR) * fb;
+                wet = float<2> (tapL, tapR);
+            }
+            else if (mode == 3) // Distortion
+            {
+                let drive = 1.0f + p1 * p1 * 18.0f;
+                let bias  = (p4 - 0.5f) * 0.45f;
+                var dSig  = x * drive + float<2> (bias, bias);
+
+                if (p2 < 0.25f)
+                {
+                    dSig = float<2> (fxFastTanh (dSig[0]), fxFastTanh (dSig[1]));
+                }
+                else if (p2 < 0.50f)
+                {
+                    dSig = clamp (dSig, float<2> (-1.0f), float<2> (1.0f));
+                }
+                else if (p2 < 0.75f)
+                {
+                    let q = dSig * 0.25f + 0.25f;
+                    dSig = float<2> (4.0f * abs (q[0] - floor (q[0] + 0.5f)) - 1.0f,
+                                     4.0f * abs (q[1] - floor (q[1] + 0.5f)) - 1.0f);
+                }
+                else
+                {
+                    let a = dSig / (1.0f + abs (dSig) * 0.5f);
+                    dSig = float<2> (floor (a[0] * 16.0f) * 0.0625f, floor (a[1] * 16.0f) * 0.0625f);
+                }
+
+                // Remove DC from bias and apply tone LP
+                let comp = 1.0f / (1.0f + p1 * 1.4f);
+                let lpHz = 900.0f + p3 * 16000.0f;
+                this.bitToneZ += (dSig * comp - this.bitToneZ) * this.onePoleAlpha (lpHz);
+                wet = this.bitToneZ;
+            }
+            else if (mode == 4) // SVF Filter + Env Follow
+            {
+                let pk = max (abs (x[0]), abs (x[1]));
+                let ea = (pk > this.envState) ? this.envAtt : this.envRel;
+                this.envState += (pk - this.envState) * ea;
+
+                let envOct = (p4 - 0.5f) * 8.0f * clamp (this.envState * 2.5f, 0.0f, 1.0f);
+                let baseHz = 45.0f * fxExp2 (p1 * 8.6f);
+                let fc     = clamp (baseHz * fxExp2 (envOct), 30.0f, 18500.0f);
+                let q      = 0.707f + p2 * p2 * 10.0f;
+
+                let g  = fxTanHalf (3.14159265f * clamp (fc * this.invSampleRate, 0.0002f, 0.42f));
+                let k  = 1.0f / q;
+                let a1 = 1.0f / (1.0f + g * (g + k));
+                let a2 = g * a1;
+                let a3 = g * a2;
+                let v3 = x - this.svfIc2;
+                let v1 = this.svfIc1 * a1 + v3 * a2;
+                let v2 = this.svfIc2 + this.svfIc1 * a2 + v3 * a3;
+                this.svfIc1 = v1 * 2.0f - this.svfIc1;
+                this.svfIc2 = v2 * 2.0f - this.svfIc2;
+
+                if (p3 < 0.25f)      wet = v2;                   // LP
+                else if (p3 < 0.50f) wet = v1;                   // BP
+                else if (p3 < 0.75f) wet = x - v1 * k - v2;      // HP
+                else                 wet = x - v1 * k;           // Notch
+            }
+            else if (mode == 5) // 6-Stage Stereo Phaser
+            {
+                let rateHz = 0.05f + p3 * p3 * 6.0f;
+                this.lfoPhase += float64 (rateHz) * float64 (this.invSampleRate);
+                if (this.lfoPhase >= 1.0) this.lfoPhase -= floor (this.lfoPhase);
+                let ph   = float (this.lfoPhase);
+                let lfoL = fxSin01 (ph);
+                let lfoR = fxSin01 (ph + 0.25f);
+
+                let centerHz = 90.0f * fxExp2 (p1 * 5.2f);
+                let sweepOct = p4 * 2.5f;
+                let fL = clamp (centerHz * fxExp2 (lfoL * sweepOct), 40.0f, 12000.0f);
+                let fR = clamp (centerHz * fxExp2 (lfoR * sweepOct), 40.0f, 12000.0f);
+
+                let wL = clamp (3.14159265f * fL * this.invSampleRate, 0.001f, 1.2f);
+                let wR = clamp (3.14159265f * fR * this.invSampleRate, 0.001f, 1.2f);
+                let cL = (1.0f - wL) / (1.0f + wL);
+                let cR = (1.0f - wR) / (1.0f + wR);
+
+                let fbAmt = clamp (p2 * 0.85f, 0.0f, 0.85f);
+                var y = x + this.phFb * fbAmt;
+
+                for (int s = 0; s < 6; ++s)
+                {
+                    let st = this.apState.at (s);
+                    let oL = -cL * y[0] + st[0];
+                    let oR = -cR * y[1] + st[1];
+                    this.apState.at (s) = float<2> (y[0] + cL * oL, y[1] + cR * oR);
+                    y = float<2> (oL, oR);
+                }
+                this.phFb = float<2> (fxFastTanh (y[0]), fxFastTanh (y[1]));
+                wet = (x + y) * 0.5f;
+            }
+            else if (mode == 6) // 4x4 Hadamard Prime Reverb
+            {
+                let sizeScale = 0.35f + p1 * 1.45f;
+                let freeze    = (p4 >= 0.5f);
+                let fbGain    = freeze ? 0.998f : (0.55f + p1 * 0.39f);
+                let dampHz    = 14000.0f - p2 * 12400.0f;
+                let dampA     = this.onePoleAlpha (dampHz);
+
+                let t0 = this.readRevTap (0, this.rLenBase.at (0) * sizeScale);
+                let t1 = this.readRevTap (1, this.rLenBase.at (1) * sizeScale);
+                let t2 = this.readRevTap (2, this.rLenBase.at (2) * sizeScale);
+                let t3 = this.readRevTap (3, this.rLenBase.at (3) * sizeScale);
+
+                this.rDamp.at (0) += (t0 - this.rDamp.at (0)) * dampA;
+                this.rDamp.at (1) += (t1 - this.rDamp.at (1)) * dampA;
+                this.rDamp.at (2) += (t2 - this.rDamp.at (2)) * dampA;
+                this.rDamp.at (3) += (t3 - this.rDamp.at (3)) * dampA;
+
+                let d0 = freeze ? t0 : this.rDamp.at (0);
+                let d1 = freeze ? t1 : this.rDamp.at (1);
+                let d2 = freeze ? t2 : this.rDamp.at (2);
+                let d3 = freeze ? t3 : this.rDamp.at (3);
+
+                // Unitary 4x4 Hadamard mixing (0.5 factor)
+                let h0 = ( d0 + d1 + d2 + d3) * 0.5f;
+                let h1 = ( d0 - d1 + d2 - d3) * 0.5f;
+                let h2 = ( d0 + d1 - d2 - d3) * 0.5f;
+                let h3 = ( d0 - d1 - d2 + d3) * 0.5f;
+
+                let injL = freeze ? 0.0f : x[0] * 0.5f;
+                let injR = freeze ? 0.0f : x[1] * 0.5f;
+
+                this.rWrite = (this.rWrite + 1) & 16383;
+                this.rBuf0.at (this.rWrite) = fxFastTanh (injL + h0 * fbGain);
+                this.rBuf1.at (this.rWrite) = fxFastTanh (injR + h1 * fbGain);
+                this.rBuf2.at (this.rWrite) = fxFastTanh (injL + h2 * fbGain);
+                this.rBuf3.at (this.rWrite) = fxFastTanh (injR + h3 * fbGain);
+
+                let mid = (t0 + t1 + t2 + t3) * 0.25f;
+                let side = (t0 - t1 + t2 - t3) * 0.25f * p3;
+                wet = float<2> (mid + side, mid - side);
+            }
+            else if (mode == 7) // Stereo Delay
+            {
+                let dSec = 0.015f + p1 * p1 * 0.885f;
+                let dSmp = dSec * fs;
+                let tap  = this.readDelayLinear (dSmp);
+                let lpA  = this.onePoleAlpha (800.0f + p3 * 16000.0f);
+                let hpA  = this.onePoleAlpha (30.0f + p4 * 1200.0f);
+                this.delLpZ += (tap - this.delLpZ) * lpA;
+                this.delHpZ += (this.delLpZ - this.delHpZ) * hpA;
+                let filt = this.delLpZ - this.delHpZ;
+
+                let fb   = clamp (p2 * 0.88f, 0.0f, 0.88f);
+                let ping = (p4 >= 0.5f);
+                let fbSig = ping ? float<2> (filt[1], filt[0]) : filt;
+
+                this.delWrite = (this.delWrite + 1) & FX_DELAY_MASK;
+                this.delBuf.at (this.delWrite) = x + float<2> (fxFastTanh (fbSig[0] * fb), fxFastTanh (fbSig[1] * fb));
+                wet = tap;
+            }
+
+            return x + (wet - x) * clamp (mix, 0.0f, 1.0f);
+        }
+    }
+}

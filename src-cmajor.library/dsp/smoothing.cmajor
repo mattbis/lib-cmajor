@@ -1,0 +1,102 @@
+// ============================================================================
+// libcmajor Definitive Fast DSP Library :: Smoothing & Envelopes
+// File      : src-cmajor.library/dsp/smoothing.cmajor
+// Namespace : libcmajor::dsp::smooth
+// Purpose   : Sample-rate independent parameter smoothers & slew limiters.
+// ============================================================================
+
+namespace libcmajor::dsp::smooth
+{
+    // Helper: compute exact one-pole coefficient at control-rate (init / event)
+    float calcAlpha (float64 timeSeconds, float64 sampleRate)
+    {
+        let fs = max (1000.0, sampleRate);
+        let t  = max (0.0001, timeSeconds);
+        return float (clamp (1.0 - exp (-1.0 / (t * fs)), 0.00001, 1.0));
+    }
+
+    struct ExpSmoother
+    {
+        float current;
+        float target;
+        float alpha;
+
+        void prepare (float64 timeSeconds, float64 sampleRate, float initialValue)
+        {
+            this.alpha   = calcAlpha (timeSeconds, sampleRate);
+            this.current = initialValue;
+            this.target  = initialValue;
+        }
+
+        void prepare (float64 timeSeconds, float64 sampleRate) { this.prepare (timeSeconds, sampleRate, 0.0f); }
+
+        void setTarget (float v) { this.target = v; }
+
+        void snap (float v)
+        {
+            this.current = v;
+            this.target  = v;
+        }
+
+        float tick()
+        {
+            this.current += (this.target - this.current) * this.alpha;
+            return this.current;
+        }
+    }
+
+    struct ExpSmootherStereo
+    {
+        float<2> current;
+        float<2> target;
+        float    alpha;
+
+        void prepare (float64 timeSeconds, float64 sampleRate, float<2> initialValue)
+        {
+            this.alpha   = calcAlpha (timeSeconds, sampleRate);
+            this.current = initialValue;
+            this.target  = initialValue;
+        }
+
+        void prepare (float64 timeSeconds, float64 sampleRate) { this.prepare (timeSeconds, sampleRate, float<2> (0.0f, 0.0f)); }
+
+        void setTarget (float<2> v) { this.target = v; }
+
+        void snap (float<2> v)
+        {
+            this.current = v;
+            this.target  = v;
+        }
+
+        float<2> tick()
+        {
+            this.current += (this.target - this.current) * this.alpha;
+            return this.current;
+        }
+    }
+
+    // Asymmetric attack / release envelope follower (zero transcendentals in tick!)
+    struct SlewLimiter
+    {
+        float state;
+        float attackAlpha;
+        float releaseAlpha;
+
+        void prepare (float64 attackSec, float64 releaseSec, float64 sampleRate)
+        {
+            this.state        = 0.0f;
+            this.attackAlpha  = calcAlpha (attackSec, sampleRate);
+            this.releaseAlpha = calcAlpha (releaseSec, sampleRate);
+        }
+
+        void reset() { this.state = 0.0f; }
+        void reset (float v) { this.state = v; }
+
+        float tick (float x)
+        {
+            let a = (x > this.state) ? this.attackAlpha : this.releaseAlpha;
+            this.state += (x - this.state) * a;
+            return this.state;
+        }
+    }
+}
